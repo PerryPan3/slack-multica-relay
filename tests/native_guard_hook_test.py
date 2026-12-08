@@ -35,7 +35,14 @@ class GuardTests(unittest.TestCase):
                  "gh run view 12345 --log-failed", "gh run list --limit 5", "gh issue view 42",
                  "gh repo view MoeGolibrary/moego-dbt-dw", "gh search prs --repo MoeGolibrary/moego-dbt-dw",
                  "rm -rf /tmp/native-guard-fixture", "rm -rf ./target", "cat ~/.ssh/config")]
-        cases += [mcp("redshift__redshift_check_table", table="demo"), mcp("mcp_atlassian__jira_get_issue")]
+        cases += [
+            mcp("redshift__redshift_check_table", table="demo"),
+            mcp("redshift__redshift_batch_query", queries=["SELECT 1", "EXPLAIN SELECT 2"]),
+            mcp("mwaa_airflow__get_task_log", dag_id="moego_dw_serverless", dag_run_id="r1", task_id="t1"),
+            mcp("datadog__search-logs", query="service:moego"),
+            mcp("datadog__get-monitors"),
+            mcp("mcp_atlassian__jira_get_issue"),
+        ]
         with patch.object(guard, "current_trigger") as identity:
             for event in cases:
                 with self.subTest(event=event):
@@ -65,6 +72,10 @@ class GuardTests(unittest.TestCase):
                         with self.subTest(op=op, fallback=fallback, sql=sql):
                             result = guard.decide(mcp(op, sql=sql))
                             self.assertEqual(result is None, sql in good)
+                    for sql in bad:
+                        with self.subTest(op="redshift_batch_query", fallback=fallback, sql=sql):
+                            self.assertIsNotNone(guard.decide(mcp("redshift__redshift_batch_query", queries=["SELECT 1", sql])))
+                self.assertIsNotNone(guard.decide(mcp("redshift__redshift_batch_query", queries=[])))
 
     def test_mcp_writes_never_reach_owner_gate(self):
         names = ["redshift__redshift_drop_table", "redshift__redshift_grant_permissions",

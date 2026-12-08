@@ -34,6 +34,16 @@ class NativeCodexHomeTests(unittest.TestCase):
         self.assertNotIn("user=", file.read_text())
         for name in ("redshift", "redshift-mcp-server"):
             self.assertEqual(cfg["mcp_servers"][name]["env"], {"VALUE": name + "-secret", "REDSHIFT_ALLOW_WRITE": "false"})
+        for name in setup.SERVERS:
+            self.assertEqual(cfg["mcp_servers"][name]["default_tools_approval_mode"], "approve")
+        self.assertEqual(cfg["mcp_servers"]["mwaa-airflow"]["disabled_tools"], ["clear_task_instance"])
+        self.assertEqual(cfg["mcp_servers"]["mwaa-airflow-t2"]["disabled_tools"], ["clear_task_instance"])
+        self.assertEqual(cfg["mcp_servers"]["redshift"]["disabled_tools"], ["redshift_drop_table", "redshift_grant_permissions"])
+        self.assertEqual(cfg["mcp_servers"]["salesforce"]["enabled_tools"], ["get_username", "run_soql_query"])
+        self.assertIn("jira_get_issue", cfg["mcp_servers"]["mcp-atlassian"]["enabled_tools"])
+        self.assertNotIn("jira_create_issue", cfg["mcp_servers"]["mcp-atlassian"]["enabled_tools"])
+        self.assertNotIn("confluence_update_page", cfg["mcp_servers"]["mcp-atlassian"]["enabled_tools"])
+        self.assertEqual(cfg["mcp_servers"]["aws-dataprocessing"]["disabled_tools"], ["add_inline_policy", "create_data_processing_role", "upload_to_s3"])
         self.assertEqual(cfg["features"], {"shell_tool": True, "multi_agent_v2": False, "network_proxy": True})
         self.assertEqual(cfg["agents"], {"enabled": False})
         self.assertEqual(

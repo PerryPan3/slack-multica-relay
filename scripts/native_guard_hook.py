@@ -189,6 +189,11 @@ def mcp_policy(name, data):
                                           "add_inline_policy", "create_data_processing_role", "upload_to_s3"}
             or re.match(r"(?:jira_|confluence_)(?:batch_)?(?:create|update|delete|transition|assign|add|edit|move|copy|set|upload|remove|link|reply)_", operation)):
         return "该 MCP 工具禁止执行写操作。"
+    if operation == "redshift_batch_query":
+        queries = data.get("queries")
+        if not isinstance(queries, list) or not queries or not all(read_sql(q, "redshift") for q in queries):
+            return "仅允许单条只读 SQL。"
+        return None
     if operation in {"redshift_query", "execute_query", "redshift_explain", "query", "query_fallback"}:
         sql = data.get("sql", data.get("query"))
         if operation == "query_fallback" and sql == "":
@@ -196,7 +201,7 @@ def mcp_policy(name, data):
         return None if read_sql(sql, "clickhouse" if "clickhouse" in server else "redshift") else "仅允许单条只读 SQL。"
     if server == "aws_dataprocessing" and operation.startswith("manage_aws_"):
         return None if re.match(r"^(?:get|list|describe|batch-get)-", data.get("operation", "")) else UNKNOWN
-    if re.match(r"(?:(?:jira|confluence)_(?:batch_)?)?(?:get|list|search|check|describe|review|aggregate|resolve|analyze)_", operation) or operation in {
+    if re.match(r"(?:(?:jira|confluence)_(?:batch_)?)?(?:get|list|search|check|describe|review|aggregate|resolve|analyze)[_-]", operation) or operation in {
         "jira_search", "confluence_search", "connection_check", "redshift_check_table", "run_soql_query",
         "answer_metric", "smoke_check",
     }:
