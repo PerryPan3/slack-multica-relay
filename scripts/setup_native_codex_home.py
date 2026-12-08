@@ -17,6 +17,39 @@ SERVERS = (
     "salesforce", "aws-dataprocessing", "moego-data-agent",
 )
 
+# Native Codex MCP tool allowlists / denylists so write tools are hidden at load time
+# while read-only analytical tools run unattended under approval_policy = "never".
+SERVER_DISABLED_TOOLS = {
+    "mwaa-airflow": ["clear_task_instance"],
+    "mwaa-airflow-t2": ["clear_task_instance"],
+    "redshift": ["redshift_drop_table", "redshift_grant_permissions"],
+    "aws-dataprocessing": ["add_inline_policy", "create_data_processing_role", "upload_to_s3"],
+}
+
+SERVER_ENABLED_TOOLS = {
+    "salesforce": ["get_username", "run_soql_query"],
+    "mcp-atlassian": [
+        "confluence_check_content_permissions", "confluence_get_attachments", "confluence_get_comments",
+        "confluence_get_inline_comments", "confluence_get_labels", "confluence_get_page",
+        "confluence_get_page_children", "confluence_get_page_diff", "confluence_get_page_history",
+        "confluence_get_page_images", "confluence_get_page_restrictions", "confluence_get_page_template",
+        "confluence_get_page_views", "confluence_get_space_page_tree", "confluence_get_space_permissions",
+        "confluence_list_page_templates", "confluence_search", "confluence_search_user",
+        "jira_batch_get_changelogs", "jira_get_agile_boards", "jira_get_all_projects",
+        "jira_get_board_issues", "jira_get_create_fields", "jira_get_cross_project_dependencies",
+        "jira_get_field_options", "jira_get_issue", "jira_get_issue_dates",
+        "jira_get_issue_development_info", "jira_get_issue_images", "jira_get_issue_proforma_forms",
+        "jira_get_issue_sla", "jira_get_issue_watchers", "jira_get_issues_development_info",
+        "jira_get_link_types", "jira_get_proforma_form_details", "jira_get_project_components",
+        "jira_get_project_epic_hierarchy", "jira_get_project_fields", "jira_get_project_issue_types",
+        "jira_get_project_issues", "jira_get_project_versions", "jira_get_queue_issues",
+        "jira_get_request_type_fields", "jira_get_request_types", "jira_get_service_desk_for_project",
+        "jira_get_service_desk_queues", "jira_get_sprint_issues", "jira_get_sprints_from_board",
+        "jira_get_transitions", "jira_get_user_profile", "jira_get_worklog",
+        "jira_search", "jira_search_assignable_users", "jira_search_fields", "jira_search_projects",
+    ],
+}
+
 
 def toml_value(value):
     """MCP configuration values are TOML scalars, arrays or inline tables."""
@@ -78,6 +111,16 @@ def render(source, trust, fallback_mcp_servers=None):
             env["REDSHIFT_ALLOW_WRITE"] = "false"
         if env:
             server["env"] = env
+        server["default_tools_approval_mode"] = "approve"
+        if name in SERVER_ENABLED_TOOLS:
+            server["enabled_tools"] = list(SERVER_ENABLED_TOOLS[name])
+            server.pop("disabled_tools", None)
+        elif name in SERVER_DISABLED_TOOLS:
+            existing_disabled = list(server.get("disabled_tools", []))
+            for tool in SERVER_DISABLED_TOOLS[name]:
+                if tool not in existing_disabled:
+                    existing_disabled.append(tool)
+            server["disabled_tools"] = existing_disabled
         lines.extend(["", f'[mcp_servers."{name}"]'])
         lines.extend(f"{toml_value(k)} = {toml_value(v)}" for k, v in server.items())
     return "\n".join(lines) + "\n"
