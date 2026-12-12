@@ -57,7 +57,7 @@ class NativeCodexHomeTests(unittest.TestCase):
             },
         )
         self.assertEqual([cfg[k] for k in ("model", "model_reasoning_effort", "service_tier", "approval_policy", "web_search")],
-                         ["gpt-6.2-astra", "high", "default", "never", "disabled"])
+                         ["gpt-6.3-astra", "high", "default", "never", "disabled"])
         self.assertFalse(cfg["analytics"]["enabled"])
         filesystem = cfg["permissions"][cfg["default_permissions"]]["filesystem"]
         self.assertEqual(filesystem[str(Path.home() / ".ssh")], "read")
