@@ -62,7 +62,7 @@ def toml_value(value):
 
 def render(source, trust, fallback_mcp_servers=None):
     command = shlex.join([str(PYTHON), str(REPO / "scripts/native_guard_hook.py")])
-    lines = ['model = "gpt-6.2-astra"', 'model_reasoning_effort = "high"',
+    lines = ['model = "gpt-6.3-astra"', 'model_reasoning_effort = "high"',
              'service_tier = "default"', 'approval_policy = "never"', 'web_search = "disabled"',
              'default_permissions = "native-relay"',
              '', '[permissions.native-relay]', 'extends = ":workspace"',
