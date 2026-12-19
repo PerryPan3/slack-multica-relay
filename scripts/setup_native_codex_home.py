@@ -51,6 +51,27 @@ SERVER_ENABLED_TOOLS = {
 }
 
 
+ALLOWED_NETWORK_DOMAINS = (
+    "github.com",
+    "api.github.com",
+    "raw.githubusercontent.com",
+    "objects.githubusercontent.com",
+    "*.githubusercontent.com",
+    "multica.devops.moego.dev",
+    "*.moego.dev",
+    "*.moego.pet",
+    "open.feishu.cn",
+    "*.feishu.cn",
+    "open.larksuite.com",
+    "*.larksuite.com",
+    "*.larkoffice.com",
+    "*.omniapp.co",
+    "*.amazonaws.com",
+    "*.atlassian.net",
+    "*.datadoghq.com",
+)
+
+
 def toml_value(value):
     """MCP configuration values are TOML scalars, arrays or inline tables."""
     if isinstance(value, dict):
@@ -70,13 +91,14 @@ def render(source, trust, fallback_mcp_servers=None):
              *(toml_value(str(path)) + ' = "read"' for path in (
                  Path.home() / ".ssh", Path.home() / ".aws", Path.home() / ".codex/auth.json",
                  Path.home() / "Library/LaunchAgents", REPO / ".private", REPO / "scripts")),
+             # Allow lark-cli to refresh OAuth tokens, locks, and cache inside the sandbox.
+             toml_value(str(Path.home() / ".lark-cli")) + ' = "write"',
+             toml_value(str(Path.home() / "Library/Application Support/lark-cli")) + ' = "write"',
              # The host hook verifies signatures. Shells and their children do not need this key.
              toml_value(str(REPO / ".private/runtime/review/key")) + ' = "deny"',
              '', '[permissions.native-relay.network]', 'enabled = true',
              '', '[permissions.native-relay.network.domains]',
-             '"github.com" = "allow"', '"api.github.com" = "allow"',
-             '"raw.githubusercontent.com" = "allow"', '"objects.githubusercontent.com" = "allow"',
-             '"multica.devops.moego.dev" = "allow"',
+             *(f'{toml_value(domain)} = "allow"' for domain in ALLOWED_NETWORK_DOMAINS),
              '', '[features]', 'network_proxy = true', 'shell_tool = true', 'multi_agent_v2 = false',
              '', '[agents]', 'enabled = false',
              '', '[analytics]', 'enabled = false',
