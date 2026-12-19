@@ -34,6 +34,10 @@ class GuardTests(unittest.TestCase):
                  "gh pr review 915 --request-changes --body 'fix the join'", "gh api -X GET repos/team/repo",
                  "gh run view 12345 --log-failed", "gh run list --limit 5", "gh issue view 42",
                  "gh repo view MoeGolibrary/moego-dbt-dw", "gh search prs --repo MoeGolibrary/moego-dbt-dw",
+                 "lark-cli docs +fetch --as user --doc 'https://mengshikeji.feishu.cn/wiki/SJXbwvJ5AipO19kXXUwcwyttnSh'",
+                 "lark-cli drive +search --as user --query omni", "lark-cli auth status",
+                 "multica issue get 01a28c90-00d9-73e3-96e5-6bdf32d0079c --output json",
+                 "multica issue comment list 01a28c90-00d9-73e3-96e5-6bdf32d0079c --output json",
                  "rm -rf /tmp/native-guard-fixture", "rm -rf ./target", "cat ~/.ssh/config")]
         cases += [
             mcp("redshift__redshift_check_table", table="demo"),
@@ -110,6 +114,8 @@ class GuardTests(unittest.TestCase):
                     "gh api endpoint --method=DELETE", "gh api endpoint -fa=b", "gh api endpoint -F k=v",
                     "gh api endpoint --raw-field=k=v", "gh api endpoint --input data.json",
                     "dbt run --select example", "dbt build", "wrangler deploy", "pnpm exec wrangler deploy",
+                    "lark-cli docs +create --as user --title test", "lark-cli im +messages-send --as user",
+                    "multica issue update 01a28c90-00d9-73e3-96e5-6bdf32d0079c --status done",
                     "launchctl list", "rm -rf /opt/old", "git diff && git push", "pnpm exec git push", "/bin/zsh -lc 'git push origin main'"]
         for sender, text, want in [("UOTHER", "可以", guard.COLLEAGUE), (guard.OWNER, "帮我看看需要改啥", guard.CONFIRM),
                                    (guard.OWNER, "不可以", guard.CONFIRM), (guard.OWNER, "<@" + guard.OWNER + "> 可以", None)]:

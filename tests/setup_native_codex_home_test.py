@@ -48,13 +48,7 @@ class NativeCodexHomeTests(unittest.TestCase):
         self.assertEqual(cfg["agents"], {"enabled": False})
         self.assertEqual(
             cfg["permissions"][cfg["default_permissions"]]["network"]["domains"],
-            {
-                "github.com": "allow",
-                "api.github.com": "allow",
-                "raw.githubusercontent.com": "allow",
-                "objects.githubusercontent.com": "allow",
-                "multica.devops.moego.dev": "allow",
-            },
+            {domain: "allow" for domain in setup.ALLOWED_NETWORK_DOMAINS},
         )
         self.assertEqual([cfg[k] for k in ("model", "model_reasoning_effort", "service_tier", "approval_policy", "web_search")],
                          ["gpt-6.3-astra", "high", "default", "never", "disabled"])
@@ -62,6 +56,7 @@ class NativeCodexHomeTests(unittest.TestCase):
         filesystem = cfg["permissions"][cfg["default_permissions"]]["filesystem"]
         self.assertEqual(filesystem[str(Path.home() / ".ssh")], "read")
         self.assertEqual(filesystem[str(setup.REPO / ".private")], "read")
+        self.assertEqual(filesystem[str(Path.home() / ".lark-cli")], "write")
         hook, = cfg["hooks"]["PreToolUse"][0]["hooks"]
         self.assertEqual(hook, {"type": "command", "command": f"{setup.PYTHON} {setup.REPO}/scripts/native_guard_hook.py"})
         self.assertEqual((self.target / "auth.json").readlink(), self.source.with_name("auth.json").resolve())

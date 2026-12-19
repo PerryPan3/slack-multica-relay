@@ -363,6 +363,36 @@ def shell_policy(command, cwd, workdir, actions):
                 or words[:1] == ["search"]
             ):
                 return UNKNOWN
+        elif name == "lark-cli":
+            if any(w in ("-h", "--help", "help", "--version", "version") for w in words):
+                continue
+            positionals = [w for w in words if not w.startswith("-")]
+            if positionals[:2] == ["auth", "status"]:
+                continue
+            if positionals[:1] == ["api"]:
+                method = next((words[i + 1].upper() for i, w in enumerate(words[:-1]) if w in ("-X", "--method")), "GET")
+                if method != "GET" or any(w in ("-d", "--data", "--body") or w.startswith(("-d=", "--data=", "--body=")) for w in words):
+                    actions.append(("lark-cli", words, cwd))
+                continue
+            action = next((w for w in positionals[1:] if w.startswith("+")), positionals[1] if len(positionals) > 1 else "")
+            read_actions = {
+                "+fetch", "+search", "+get", "+list", "+read", "+info", "+meta", "+download", "+export",
+                "+agenda", "+notes", "+messages-list", "+messages-search", "+chats-search", "+chat-messages-list",
+                "+get-my-tasks", "+my-tasks", "+tree", "+children", "+comments", "+history", "+diff",
+                "get", "list", "search", "describe", "status", "schema",
+            }
+            if action in read_actions or re.fullmatch(r"\+?(?:get|list|search|read|fetch|view|describe|check|meta|info|download|export)[-_a-z0-9]*", action):
+                continue
+            actions.append(("lark-cli", words, cwd))
+        elif name == "multica":
+            positionals = [w for w in words if not w.startswith("-")]
+            if (any(w in ("-h", "--help", "--version") for w in words)
+                    or positionals[:2] in (["issue", "get"], ["issue", "list"], ["issue", "search"], ["issue", "runs"],
+                                           ["skill", "get"], ["skill", "list"], ["agent", "get"], ["agent", "list"],
+                                           ["runtime", "list"], ["workspace", "get"], ["workspace", "list"], ["auth", "status"])
+                    or positionals[:3] in (["issue", "comment", "list"], ["agent", "skills", "list"])):
+                continue
+            actions.append(("multica", words, cwd))
         elif name == "dbt":
             if any(word in ("run", "build", "run-operation", "seed", "snapshot", "retry", "clone") for word in words):
                 actions.append(("dbt", words, cwd))
