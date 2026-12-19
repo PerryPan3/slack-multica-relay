@@ -57,6 +57,7 @@ class NativeCodexHomeTests(unittest.TestCase):
         self.assertEqual(filesystem[str(Path.home() / ".ssh")], "read")
         self.assertEqual(filesystem[str(setup.REPO / ".private")], "read")
         self.assertEqual(filesystem[str(Path.home() / ".lark-cli")], "write")
+        self.assertEqual(filesystem[str(Path.home() / "Library/Application Support/lark-cli")], "write")
         hook, = cfg["hooks"]["PreToolUse"][0]["hooks"]
         self.assertEqual(hook, {"type": "command", "command": f"{setup.PYTHON} {setup.REPO}/scripts/native_guard_hook.py"})
         self.assertEqual((self.target / "auth.json").readlink(), self.source.with_name("auth.json").resolve())

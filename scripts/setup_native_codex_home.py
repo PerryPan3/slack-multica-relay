@@ -93,6 +93,7 @@ def render(source, trust, fallback_mcp_servers=None):
                  Path.home() / "Library/LaunchAgents", REPO / ".private", REPO / "scripts")),
              # Allow lark-cli to refresh OAuth tokens, locks, and cache inside the sandbox.
              toml_value(str(Path.home() / ".lark-cli")) + ' = "write"',
+             toml_value(str(Path.home() / "Library/Application Support/lark-cli")) + ' = "write"',
              # The host hook verifies signatures. Shells and their children do not need this key.
              toml_value(str(REPO / ".private/runtime/review/key")) + ' = "deny"',
              '', '[permissions.native-relay.network]', 'enabled = true',
