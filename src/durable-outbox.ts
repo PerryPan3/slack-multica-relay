@@ -51,6 +51,7 @@ export class DurableOutbox {
         if (await this.command(['SET',lock,owner,'NX','EX','120']) !== 'OK') return;
         let entry: Entry | undefined;
         let retry = false;
+        let deferred = false;
         let code = 'invalid_outbox_entry';
         try {
           const raw=await this.command(['GET',key]);
@@ -61,7 +62,8 @@ export class DurableOutbox {
             if (this.now()-entry.created >= RETENTION*1000) code='outbox_expired';
             else {
               const response=await process(JSON.stringify(entry.payload));
-              retry=response.status===429 || response.status>=500;
+              deferred=response.status===202;
+              retry=!deferred && (response.status===429 || response.status>=500);
               const result=await response.json() as {action?:string;reason?:string;error?:string};
               const value=result.reason ?? result.error ?? result.action;
               code=typeof value==='string' && /^[a-z0-9_]+$/.test(value) ? value : 'processing_failed';
@@ -77,10 +79,11 @@ export class DurableOutbox {
           // Retain private evidence for inspection; do not post operational failures to Slack.
           await this.command(['SET',key+':failed',JSON.stringify({...entry,reason:code}),'EX',String(RETENTION)]);
         }
-        const next = retry && entry && !exhausted ? JSON.stringify(entry) : '';
+        const next = (retry || deferred) && entry && !exhausted ? JSON.stringify(entry) : '';
+        const delaySeconds = deferred ? 60 : Math.min(300,60*(entry?.failures ?? 1));
         await this.command(['EVAL',SETTLE,'3',key,this.prefix,lock,owner,next,
-          String(this.now()+Math.min(300,60*(entry?.failures ?? 1))*1000),String(RETENTION)]);
-        console.info('relay_outbox',{job:key.slice(-64),action:exhausted?'exhausted':retry?'retry':code});
+          String(this.now()+delaySeconds*1000),String(RETENTION)]);
+        console.info('relay_outbox',{job:key.slice(-64),action:exhausted?'exhausted':deferred?'deferred':retry?'retry':code});
       }));
     }
   }

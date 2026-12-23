@@ -6,6 +6,8 @@ export interface RelayConfig {
   targetUserIds: Set<string>;
   targetSubteamIds: Set<string>;
   allowedUserAppIds?: Set<string>;
+  allowedUserBotGrants?: ReadonlySet<string>;
+  maxUserBotTurnsPerThread?: number;
   cancelKeywords: Set<string>;
   allowedChannelIds: Set<string>;
   allowAllChannels: boolean;
@@ -19,6 +21,8 @@ export interface RelayConfig {
   multicaWorkspaceId: string;
   multicaProjectId: string;
   multicaAgentId: string;
+  multicaOperatorAgentId?: string;
+  relayOwnerSlackUserId?: string;
   slackReactionToken: string;
   slackContextToken: string;
   slackReactionName: string;
@@ -56,12 +60,39 @@ export function loadRelayConfig(
     targetUserIds,
     targetSubteamIds,
     allowedUserAppIds: ids(env.SLACK_ALLOWED_USER_APP_IDS),
+    allowedUserBotGrants: userBotGrants(env.SLACK_ALLOWED_USER_BOT_GRANTS),
+    maxUserBotTurnsPerThread: userBotTurnLimit(env.SLACK_USER_BOT_MAX_TURNS_PER_THREAD),
     cancelKeywords: cancelKeywords(env.SLACK_CANCEL_KEYWORDS),
     multicaApiBaseUrl: https(required(env, "MULTICA_API_BASE_URL")),
     multicaApiToken: required(env, "MULTICA_API_TOKEN"),
     multicaWorkspaceId: required(env, "MULTICA_WORKSPACE_ID"),
     multicaProjectId: required(env, "MULTICA_PROJECT_ID"),
-    multicaAgentId: required(env, "MULTICA_AGENT_ID"),
+    multicaAgentId: env.MULTICA_REVIEWER_AGENT_ID?.trim() || required(env, "MULTICA_AGENT_ID"),
+    ...(() => {
+      const reviewerId = env.MULTICA_REVIEWER_AGENT_ID?.trim() || required(env, "MULTICA_AGENT_ID");
+      const operatorId = env.MULTICA_OPERATOR_AGENT_ID?.trim() || undefined;
+      const explicitOwner = env.RELAY_OWNER_SLACK_USER_ID?.trim() ? singleId(env.RELAY_OWNER_SLACK_USER_ID.trim()) : undefined;
+      const singleAllowed = !allowedSenders.all && allowedSenders.ids.size === 1 ? [...allowedSenders.ids][0] : undefined;
+      if (explicitOwner && singleAllowed && explicitOwner !== singleAllowed) {
+        throw new Error("invalid_configuration");
+      }
+      const ownerId = explicitOwner ?? singleAllowed;
+      if (operatorId) {
+        if (operatorId === reviewerId) throw new Error("invalid_configuration");
+        // Dual-role mode requires the same single-owner invariant enforced by worker-reply & failure-notification.
+        if (allowedSenders.all || allowedSenders.ids.size !== 1 || !singleAllowed) {
+          throw new Error("invalid_configuration");
+        }
+        if (explicitOwner && explicitOwner !== singleAllowed) {
+          throw new Error("invalid_configuration");
+        }
+        if (!targetUserIds.has(singleAllowed)) throw new Error("invalid_configuration");
+      }
+      return {
+        ...(operatorId ? { multicaOperatorAgentId: operatorId } : {}),
+        ...(ownerId ? { relayOwnerSlackUserId: ownerId } : {}),
+      };
+    })(),
     slackReactionToken:
       env.SLACK_BOT_TOKEN?.trim() || required(env, "SLACK_USER_TOKEN"),
     slackContextToken: required(env, "SLACK_CONTEXT_TOKEN"),
@@ -92,6 +123,21 @@ function ids(value: string | undefined): Set<string> {
     throw new Error("invalid_identifier");
   return new Set(values);
 }
+function userBotGrants(value?: string): ReadonlySet<string> {
+  if (!value?.trim()) return new Set();
+  const grants = value.split(",").map(entry => entry.trim());
+  if (grants.some(entry => !/^U[A-Z0-9]+:A[A-Z0-9]+:B[A-Z0-9]+$/u.test(entry)))
+    throw new Error("invalid_identifier");
+  return new Set(grants);
+}
+export const DEFAULT_USER_BOT_TURNS = 2;
+function userBotTurnLimit(value?: string): number {
+  if (value === undefined) return DEFAULT_USER_BOT_TURNS;
+  const limit = Number(value);
+  if (!/^\d+$/u.test(value.trim()) || !Number.isSafeInteger(limit) || limit < 1)
+    throw new Error("invalid_configuration");
+  return limit;
+}
 function policyIds(value: string): { ids: Set<string>; all: boolean } {
   const normalized = value.trim();
   if (normalized.toLowerCase() === "all") return { ids: new Set(), all: true };
@@ -112,6 +158,43 @@ function https(value: string): string {
   return value.replace(/\/+$/u, "");
 }
 
+function singleId(value: string): string {
+  if (!/^[A-Z][A-Z0-9]+$/u.test(value)) throw new Error("invalid_identifier");
+  return value;
+}
+export function resolveOwnerId(config: {
+  relayOwnerSlackUserId?: string;
+  allowedSenderIds?: ReadonlySet<string>;
+  allowAllSenders?: boolean;
+}): string | undefined {
+  if (config.relayOwnerSlackUserId) return config.relayOwnerSlackUserId;
+  if (!config.allowAllSenders && config.allowedSenderIds?.size === 1) {
+    return [...config.allowedSenderIds][0];
+  }
+  return undefined;
+}
+export function resolveTargetAgent(
+  event: { senderUserId: string; sourceAppId?: string; sourceBotId?: string },
+  config: {
+    multicaAgentId: string;
+    multicaOperatorAgentId?: string;
+    relayOwnerSlackUserId?: string;
+    allowedSenderIds?: ReadonlySet<string>;
+    allowAllSenders?: boolean;
+  },
+): { agentId: string; role: "reviewer" | "operator" } {
+  const owner = resolveOwnerId(config);
+  if (
+    config.multicaOperatorAgentId &&
+    owner &&
+    event.senderUserId === owner &&
+    !event.sourceAppId &&
+    !event.sourceBotId
+  ) {
+    return { agentId: config.multicaOperatorAgentId, role: "operator" };
+  }
+  return { agentId: config.multicaAgentId, role: "reviewer" };
+}
 function cancelKeywords(value: string | undefined): Set<string> {
   const keywords = (value ?? "")
     .split(",")

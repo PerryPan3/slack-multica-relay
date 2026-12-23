@@ -44,7 +44,9 @@ Slack IDs are comma-separated uppercase identifiers. `SLACK_TARGET_USER_IDS` and
 | `SLACK_ALLOWED_CHANNEL_IDS` | Yes | Comma-separated Channel IDs. Use `all` only when every channel is intentionally allowed; missing or empty values prevent startup. |
 | `SLACK_BLOCKED_CHANNEL_IDS` | No | Channel IDs that must never trigger, including when the allowlist is `all`. |
 | `SLACK_ALLOWED_SENDER_IDS` | No | User IDs allowed to trigger. Missing or empty values mean `all`; an owner-only deployment should set the exact owner ID. |
-| `SLACK_ALLOWED_USER_APP_IDS` | No | Comma-separated IDs of trusted apps that send requests as users. Empty or absent rejects all app messages. |
+| `SLACK_ALLOWED_USER_APP_IDS` | No | Comma-separated IDs of apps posting as users without bot identity. Empty or absent rejects these app messages. |
+| `SLACK_ALLOWED_USER_BOT_GRANTS` | No | Comma-separated `USER_ID:APP_ID:BOT_ID` triples, e.g. `U2:ABOTAPP:BBOTID`. Empty or absent denies all user-bots. Each ID starts with U, A or B respectively, followed by one or more uppercase letters or digits. Malformed or empty list entries invalidate the configuration. |
+| `SLACK_USER_BOT_MAX_TURNS_PER_THREAD` | No | Maximum bot-triggered turns per thread. Defaults to `2`. If set, use a positive decimal safe integer. |
 | `SLACK_BLOCKED_SENDER_IDS` | No | User IDs that must never trigger. |
 | `SLACK_BOT_TOKEN` | Conditional | Preferred identity for reaction add/read/remove; requires reactions:read and reactions:write. |
 | `SLACK_USER_TOKEN` | Conditional | Used for reactions when Bot is not configured. |
@@ -54,7 +56,11 @@ Slack IDs are comma-separated uppercase identifiers. `SLACK_TARGET_USER_IDS` and
 
 The Slack App Request URL is `https://<deployment-host>/api/slack/events`. Subscribe only to message events required by the selected conversation types. Install the App in private channels when needed.
 
-Delegated requests must carry a verified `app_id` and the sender’s `user`, without `bot_id`, `bot_profile`, bot subtypes, or Relay delivery markers. App trust does not widen sender, conversation, or task permissions. Ingress, queue consumption, and final replies recheck app trust. Before replying, the Relay rereads the source and verifies the exact app ID, sender, and text. Display names and “Sent using Claude” text do not establish identity.
+Delegated messages must retain the sender’s `user`. The app allowlist applies only when both `bot_id` and `bot_profile` are absent. A user-bot must match the exact `user`, `app_id` and `bot_id` in a single independent grant. If supplied, `bot_profile` must be an object and any `id` and `app_id` fields must match the top-level IDs. All sources reject `bot_message`, `message_changed`, `message_deleted` and any block ID beginning with `relay-delivery-`.
+
+Existing workspace, mention, channel, sender, blocklist and task restrictions still apply. Bots cannot trigger as any target user or cancel tasks. Ingress, consumption, network recovery and Worker replies recheck current grants. Before posting, the Worker rereads the original thread and checks the author, app ID, bot ID and text. Revocation or a changed source prevents delivery.
+
+All granted bots share one limit per Multica workspace, project, agent and Slack team, channel and thread. Redis retains thread state for 90 days from the latest save. Durable ingress skips known excess messages. The consumer enforces the limit under the thread lock, deduplicating by Slack message timestamp. It reserves a slot before writing and counts the turn once the Issue or comment is confirmed. A definite rejection releases the slot. An unknown outcome holds it until a retry verifies the original marker. Excess new bot messages stop with `bot_turn_limit_reached` and no retry. Retries of the same timestamp do not consume another turn. Humans and apps without bot identity bypass this limit.
 
 | Variable | Required | Value and source |
 | --- | --- | --- |

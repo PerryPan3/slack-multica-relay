@@ -1,6 +1,6 @@
 import { DurableOutbox } from "./durable-outbox.js";
 import { networkRecovery } from "./network-recovery.js";
-import { loadRelayConfig } from "./config.js";
+import { loadRelayConfig, resolveTargetAgent } from "./config.js";
 import { runtimeOnline } from "./multica-api.js";
 import { acceptSlack, consumeQueue, json, processRelayPayload, recoverConfiguredMessages } from './http.js';
 
@@ -8,10 +8,32 @@ export default {
   async scheduled(_event: {cron?: string}, env: Record<string, string | undefined>): Promise<void> {
     if (env.RELAY_DURABLE_SCHEDULER === 'true' && _event.cron !== '15 1 * * *') {
       const config = loadRelayConfig(env);
-      if (!await runtimeOnline(config, env.MULTICA_RUNTIME_ID)) return;
-      try { await recoverConfiguredMessages(env); }
-      catch { console.warn('relay_recovery',{action:'retry'}); }
-      await new DurableOutbox(config).drain(raw => processRelayPayload(raw, env));
+      const reviewerOnline = await runtimeOnline(config, env.MULTICA_RUNTIME_ID);
+      const operatorOnline = env.MULTICA_OPERATOR_RUNTIME_ID
+        ? await runtimeOnline(config, env.MULTICA_OPERATOR_RUNTIME_ID)
+        : !config.multicaOperatorAgentId && reviewerOnline;
+      if (!reviewerOnline && !operatorOnline) return;
+      if (reviewerOnline) {
+        try { await recoverConfiguredMessages(env); }
+        catch { console.warn('relay_recovery',{action:'retry'}); }
+      }
+      await new DurableOutbox(config).drain(async raw => {
+        try {
+          const parsed = JSON.parse(raw) as { kind?: unknown; operation?: unknown; senderUserId?: string; sourceAppId?: string; sourceBotId?: string };
+          if (parsed && parsed.kind !== 'thread_reply' && parsed.operation !== 'cancel' && typeof parsed.senderUserId === 'string') {
+            const { role } = resolveTargetAgent(parsed as { senderUserId: string; sourceAppId?: string; sourceBotId?: string }, config);
+            if (role === 'operator' && !operatorOnline) {
+              return json({ action: 'deferred', reason: 'operator_runtime_offline' }, 202);
+            }
+            if (role === 'reviewer' && !reviewerOnline) {
+              return json({ action: 'deferred', reason: 'reviewer_runtime_offline' }, 202);
+            }
+          }
+        } catch {
+          // Malformed payloads continue to processRelayPayload for permanent rejection.
+        }
+        return processRelayPayload(raw, env);
+      });
       return;
     }
     const baseUrl = new URL(env.MULTICA_API_BASE_URL ?? '');

@@ -5,7 +5,7 @@ import { targetsIn } from "./github-review.js";
 import type { ThreadContext } from "./context-envelope.js";
 import type { SlackThreadEvent } from "./thread-router.js";
 
-interface Scope extends BusinessScope {cancelKeywords?:ReadonlySet<string>;team:string; owner?:string; reviewChannel?:string; reviewGrants?:string; selfChannel?:string; localEnabled:boolean; key?:string}
+interface Scope extends BusinessScope {cancelKeywords?:ReadonlySet<string>;team:string; owner?:string; reviewChannel?:string; reviewGrants?:string; selfChannel?:string; localEnabled:boolean; key?:string; compact?:boolean; role?:"reviewer"|"operator"}
 export interface BusinessScope {businessChannel?:string; businessSenders?:string; businessTestDm?:string; businessGrants?:string}
 function hasGrant(event:SlackThreadEvent, grants?:string) {
   if (!/^[CDG][A-Z0-9]+$/.test(event.channelId)) return false;
@@ -20,12 +20,13 @@ export function businessAllowed(event:SlackThreadEvent, scope:BusinessScope, own
 }
 export function routeTicket(event:SlackThreadEvent, context:ThreadContext, scope:Scope) {
   if (!scope.key || scope.team !== event.teamId || event.mention.type !== "user" || event.mention.id !== scope.owner) return;
-  const own = isOwnerSelfMention(event,scope.owner,scope.team);
+  const own = isOwnerSelfMention(event,scope.owner,scope.team) && !event.sourceAppId && !event.sourceBotId;
   const local = own && scope.localEnabled;
+  const operator = own && scope.role === "operator";
   const review = Boolean(local && (scope.reviewChannel || scope.reviewGrants)) || event.channelId === scope.reviewChannel || hasGrant(event,scope.reviewGrants) ||
     (own && /^D[A-Z0-9]+$/.test(event.channelId) && event.channelId === scope.selfChannel);
   const business = businessAllowed(event,scope,scope.owner,scope.team);
-  if (!review && !local && !business) return;
+  if (!review && !local && !business && !operator) return;
 
   const root = context.timeline.messages.find(m => m.ts === event.threadTs);
   const thread = root ? [root,...(root.replies?.messages || [])].filter(m => m.ts < event.messageTs) : [];
@@ -38,8 +39,10 @@ export function routeTicket(event:SlackThreadEvent, context:ThreadContext, scope
     .map(m=>({author:m.authorId,ts:m.ts}));
   const partial = false;
   const binding = [event.teamId,event.channelId,event.threadTs,event.messageTs,event.senderUserId,event.mention.id,event.text];
-  const payload = {binding,review,local,business,history,targets,cancellations,overflow:false,
-    partial};
+  const roleFields = scope.role ? {role:scope.role,sourceAppId:event.sourceAppId ?? null,sourceBotId:event.sourceBotId ?? null} : {};
+  const payload = scope.compact
+    ? {binding,review,local,business,...roleFields}
+    : {binding,review,local,business,...roleFields,history,targets,cancellations,overflow:false,partial};
   const body=Buffer.from(JSON.stringify(payload)).toString("base64url");
   return "intent1."+body+"."+createHmac("sha256",scope.key).update("intent/1:"+body).digest("hex");
 }

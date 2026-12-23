@@ -39,6 +39,14 @@ it('returns only the authenticated paused run, and waits while any run in the th
   f.runs.unshift({...f.runs[0],id:'other',status:'running'});
   expect(await (await networkRecovery(f.request(),env,f.send)).json()).toEqual({action:'waiting'});
 });
+it('requires the frozen user-bot grant to resume a paused run', async () => {
+  const f = fixture();
+  Object.assign(f.payload.eventPayload, { senderUserId: 'U2', sourceAppId: 'ABOTAPP', sourceBotId: 'BBOTID' });
+  const settings = { ...env, SLACK_CHANNEL_SENDER_GRANTS: 'D1:U2', SLACK_ALLOWED_USER_BOT_GRANTS: 'U2:ABOTAPP:BBOTID' };
+  expect(await (await networkRecovery(f.request(), settings, f.send)).json()).toEqual({ action: 'resume', runId: 'run' });
+  const revoked = { ...settings, SLACK_ALLOWED_USER_APP_IDS: 'ABOTAPP', SLACK_ALLOWED_USER_BOT_GRANTS: '' };
+  expect(await (await networkRecovery(f.request(), revoked, f.send)).json()).toEqual({ action: 'cancelled' });
+});
 it('rejects unsigned or stale readiness claims before accessing state',async()=>{
   const f=fixture();
   expect((await networkRecovery(f.request('wrong'),env,f.send)).status).toBe(401);

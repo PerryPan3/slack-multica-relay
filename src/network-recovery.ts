@@ -1,12 +1,12 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
-import { loadRelayConfig } from './config.js';
+import { loadRelayConfig, resolveTargetAgent } from './config.js';
 import { digest, messageKey, threadKey, type SlackThreadEvent } from './thread-router.js';
 import { UpstashThreadStore } from './thread-store.js';
 import { getIssue, findComment, listIssueRuns, isActiveRun } from './multica-api.js';
 import { reviewPresentation } from './github-review.js';
 import { readTaskEnvelope } from './task-presentation.js';
 import { compareTs } from './context-envelope.js';
-import { allowedSourceApp, findTargetMention } from './mentions.js';
+import { allowedEventSource, findTargetMention } from './mentions.js';
 import { channelSenderAllowed, workerReadToken } from './worker-reply.js';
 import { notifyOwnerFailure } from './failure-notification.js';
 
@@ -37,19 +37,39 @@ export async function networkRecovery(request: Request, env: Record<string,strin
       state.ignoredThrough && compareTs(event.messageTs,state.ignoredThrough)<=0) return result('cancelled');
   if (digest(threadKey(event))!==input.thread || digest(messageKey(event))!==input.message ||
       event.teamId!==config.teamId || Date.now()/1000-Number(event.messageTs)>7*86400 ||
-      !allowedSourceApp(event.sourceAppId,config.allowedUserAppIds) ||
+      !allowedEventSource(event,config) ||
       !workerReadToken(event,config,env.SLACK_CHANNEL_READ_TOKEN) ||
       !channelSenderAllowed(event,config,env.SLACK_CHANNEL_SENDER_GRANTS) ||
       !findTargetMention(event.text,config.targetUserIds,new Set())) return result('cancelled');
-  const issue=await getIssue(config,state.issueId,send);
-  if (!issue.description?.startsWith('<!-- relay-thread:'+scope+':'+input.thread+' -->\n')) return result('cancelled');
-  const root=readTaskEnvelope(issue.description).eventPayload;
+  const target = resolveTargetAgent(event, config);
+  const rootIssue = await getIssue(config, state.issueId, send);
+  if (!rootIssue.description?.startsWith('<!-- relay-thread:'+scope+':'+input.thread+' -->\n') || rootIssue.parent_issue_id) {
+    return result('cancelled');
+  }
+  const rootAgentId = rootIssue.assignee_id || config.multicaAgentId;
+  const isSubtask = !!config.multicaOperatorAgentId && target.agentId !== rootAgentId;
+  let issue = rootIssue;
+  if (isSubtask) {
+    const subId = target.role === 'operator' ? state.operatorIssueId : state.reviewerIssueId;
+    if (!subId) return result('cancelled');
+    issue = await getIssue(config, subId, send);
+    const subScope = digest([config.multicaWorkspaceId,config.multicaProjectId,target.agentId].join(':'));
+    if (
+      issue.assignee_id !== target.agentId ||
+      issue.parent_issue_id !== state.issueId ||
+      !issue.description?.startsWith('<!-- relay-subtask:'+subScope+':'+input.thread+' -->\n')
+    ) return result('cancelled');
+  } else if (rootAgentId !== target.agentId) {
+    return result('cancelled');
+  }
+  const issueAgentId = issue.assignee_id || config.multicaAgentId;
+  const root=readTaskEnvelope(issue.description!).eventPayload;
   let trigger:string|undefined;
   if (digest(messageKey(root))!==input.message) {
     trigger=(await findComment(config,issue.id,'<!-- relay-message:'+input.message+' -->',send))?.id;
     if (!trigger) return result('waiting');
   }
-  const all=(await listIssueRuns(config,issue.id,send)).filter(r=>r.agent_id===config.multicaAgentId);
+  const all=(await listIssueRuns(config,issue.id,send)).filter(r=>r.agent_id===issueAgentId);
   if (all.some(isActiveRun)) return result('waiting');
   const runs=all.filter(r=>(r.trigger_comment_id||undefined)===trigger);
   if (!runs.length) return result('waiting');

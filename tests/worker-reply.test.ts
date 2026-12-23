@@ -62,7 +62,8 @@ function fixture(source: SlackThreadEvent = event, readIdentity = source.channel
     posts: 0,
     sourceText: event.text,
     sourceAppId: event.sourceAppId,
-    sourceBotId: undefined as string | undefined,
+    sourceBotId: event.sourceBotId,
+    sourceProfile: undefined as unknown,
     runStatus: "completed",
     previousOutputs: [] as string[],
     loseResponse: false,
@@ -118,8 +119,8 @@ function fixture(source: SlackThreadEvent = event, readIdentity = source.channel
       return Response.json({
         ok: true,
         messages: [
-          { ts: event.threadTs, user: event.senderUserId, text: state.sourceText, app_id:state.sourceAppId, bot_id:state.sourceBotId },
-          ...(event.messageTs!==event.threadTs ? [{ts:event.messageTs,thread_ts:event.threadTs,user:event.senderUserId,text:state.sourceText,app_id:state.sourceAppId,bot_id:state.sourceBotId}] : []),
+          { ts: event.threadTs, user: event.senderUserId, text: state.sourceText, app_id:state.sourceAppId, bot_id:state.sourceBotId,bot_profile:state.sourceProfile },
+          ...(event.messageTs!==event.threadTs ? [{ts:event.messageTs,thread_ts:event.threadTs,user:event.senderUserId,text:state.sourceText,app_id:state.sourceAppId,bot_id:state.sourceBotId,bot_profile:state.sourceProfile}] : []),
           ...(posted ? [posted] : []),
         ],
       });
@@ -180,6 +181,27 @@ describe("Worker self-DM replies", () => {
     expect(await deliverReply(job, config, send)).toBe("sent");
     expect(await deliverReply(job, config, send)).toBe("already_sent");
     expect(state.posts).toBe(1);
+  });
+  it("rechecks user-bot grants and the exact frozen bot and app before sending", async () => {
+    const settings = { ...config, allowedUserAppIds: new Set(["ABOTAPP"]),
+      allowedUserBotGrants: new Set(["U2:ABOTAPP:BBOTID", "U2:ABOTAPP:BOTHER", "U2:AOTHER:BBOTID"]) };
+    const source = { ...event, senderUserId: "U2", sourceAppId: "ABOTAPP", sourceBotId: "BBOTID", messageTs: "10.002" };
+    const good = fixture(source);
+    good.state.sourceProfile = { id: "BBOTID", app_id: "ABOTAPP" };
+    expect(await deliverReply(good.job, settings, good.send, undefined, "D1:U2")).toBe("sent");
+    expect(good.state.posts).toBe(1);
+    for (const change of [{ sourceBotId: "BOTHER" }, { sourceAppId: "AOTHER" }, { sourceBotId: undefined },
+      { sourceAppId: undefined }, { sourceProfile: { id: "BOTHER" } }]) {
+      const f = fixture(source);
+      Object.assign(f.state, change);
+      expect(await deliverReply(f.job, settings, f.send, undefined, "D1:U2")).toBe("source_changed");
+      expect(f.state.posts).toBe(0);
+    }
+    const revoked = fixture(source);
+    expect(await deliverReply(revoked.job, { ...settings, allowedUserBotGrants: new Set() },
+      revoked.send, undefined, "D1:U2")).toBe("reply_scope_rejected");
+    expect(await deliverReply(revoked.job, settings, revoked.send)).toBe("reply_scope_rejected");
+    expect(revoked.state.posts).toBe(0);
   });
   it("replies once to a trusted delegated request and rechecks its exact source",async()=>{
     const settings={...config,allowedUserAppIds:new Set(['ATRUSTED','AOTHER'])};

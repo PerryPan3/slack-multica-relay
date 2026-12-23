@@ -93,6 +93,80 @@ function fixture() {
     },
   };
 }
+describe("user-bot thread budget", () => {
+  const bot = { ...root, sourceAppId: "ABOTAPP", sourceBotId: "BBOTID" };
+  const next = { ...bot, messageTs: "101.000001" };
+  const third = { ...bot, messageTs: "102.000001", sourceBotId: "BOTHER" };
+
+  it("counts persisted timestamps across bots, keeps retries idempotent and still admits humans", async () => {
+    const f = fixture();
+    const route = (e: SlackThreadEvent) => routeSlackThreadEvent(e, f.config, f.fetcher);
+    expect((await route(bot)).action).toBe("created");
+    expect((await route(next)).action).toBe("comment_persisted");
+    expect((await route(next)).action).toBe("duplicate");
+    expect(readTaskEnvelope(f.issues[0].description).eventPayload).toMatchObject(bot);
+    expect(readTaskEnvelope(f.comments[0].content).eventPayload).toMatchObject(next);
+    await expect(route(third)).rejects.toThrow("bot_turn_limit_reached");
+    expect(f.commentPosts).toBe(1);
+    expect((await route({ ...root, messageTs: "103.000001" })).action).toBe("comment_persisted");
+    await expect(route(third)).rejects.toThrow("bot_turn_limit_reached");
+    expect(f.commentPosts).toBe(2);
+    expect((await route({ ...third, threadTs: third.messageTs })).action).toBe("created");
+  });
+
+  it("serializes competing turns and scopes the limit by agent", async () => {
+    const f = fixture();
+    f.config.maxUserBotTurnsPerThread = 1;
+    const winner = routeSlackThreadEvent(bot, f.config, f.fetcher);
+    await expect(routeSlackThreadEvent(next, f.config, f.fetcher)).rejects.toThrow("thread_lock_busy");
+    await winner;
+    await expect(routeSlackThreadEvent(next, f.config, f.fetcher)).rejects.toThrow("bot_turn_limit_reached");
+    expect((await routeSlackThreadEvent(next, { ...f.config, multicaAgentId: "agent2" }, f.fetcher)).action).toBe("created");
+  });
+
+  it.each(["issue", "comment"])("reserves an uncertain %s until marker recovery without double posting", async kind => {
+    const f = fixture();
+    f.config.maxUserBotTurnsPerThread = 1;
+    const route = (e: SlackThreadEvent) => routeSlackThreadEvent(e, f.config, f.fetcher);
+    if (kind === "comment") {
+      await route(root);
+      f.loseCommentResponse();
+    } else f.loseIssueResponse();
+    await expect(route(next)).rejects.toThrow("lost response");
+    await expect(route(third)).rejects.toThrow("bot_turn_limit_reached");
+    expect((await route(next)).issueId).toBe("issue-1");
+    expect((await route(next)).action).toBe("duplicate");
+    await expect(route(third)).rejects.toThrow("bot_turn_limit_reached");
+    expect(f.issuePosts).toBe(1);
+    expect(f.commentPosts).toBe(kind === "comment" ? 1 : 0);
+  });
+
+  it.each(["issue", "comment"])("does not charge a rejected %s or a failed preparation", async kind => {
+    const f = fixture();
+    f.config.maxUserBotTurnsPerThread = 1;
+    if (kind === "comment") await routeSlackThreadEvent(root, f.config, f.fetcher);
+    await expect(routeSlackThreadEvent(next, { ...f.config, readContext: async () => {
+      throw new Error("context_required_unavailable");
+    } }, f.fetcher)).rejects.toThrow("context_required_unavailable");
+    await expect(routeSlackThreadEvent({ ...next, messageTs: "101.000002" }, f.config, async (url, init) =>
+      init?.method === "POST" ? Response.json({}, { status: 429 }) : f.fetcher(url, init)
+    )).rejects.toThrow("multica_http_error");
+    expect((await routeSlackThreadEvent(third, f.config, f.fetcher)).action)
+      .toBe(kind === "issue" ? "created" : "comment_persisted");
+  });
+
+  it("rejects damaged turn state without blocking human messages", async () => {
+    const f = fixture();
+    await routeSlackThreadEvent(root, f.config, f.fetcher);
+    const key = "relay:" + digest("ws:project:agent") + ":thread:" + digest("T1:C1:" + root.threadTs);
+    const state = JSON.parse((await f.config.store.get(key))!);
+    await f.config.store.set(key, JSON.stringify({ ...state, botTurns: ["invalid"] }), 120);
+    await expect(routeSlackThreadEvent(next, f.config, f.fetcher)).rejects.toThrow("invalid_thread_state");
+    expect((await routeSlackThreadEvent({ ...root, messageTs: third.messageTs }, f.config, f.fetcher)).action)
+      .toBe("comment_persisted");
+  });
+});
+
 describe("direct Issue routing", () => {
   it("creates distinct issues for two simultaneous different Slack threads", async () => {
     const f = fixture();
