@@ -9,6 +9,7 @@ import {
 import { compareTs } from "./context-envelope.js";
 import { readTaskEnvelope } from "./task-presentation.js";
 import { clearOwnSlackReactions } from "./reaction.js";
+import { digest, threadKey } from "./thread-router.js";
 import type {
   SlackThreadEvent,
   ThreadState,
@@ -81,31 +82,101 @@ export async function cancelThread(
       return finish("ignored");
     state.rootMessageKey = `${original.teamId}:${original.channelId}:${original.messageTs}`;
     state.issueId = existing.id;
+    state.issueAgentId = existing.assignee_id ?? config.multicaAgentId;
     state.creating = false;
     await save();
   }
   const issue = await getIssue(config, state.issueId, fetchImpl);
   if (!issue.description?.startsWith(marker + "\n"))
     throw new Error("invalid_issue_scope");
+  if (!state.issueAgentId) {
+    state.issueAgentId = issue.assignee_id ?? config.multicaAgentId;
+    await save();
+  }
+  const validAgentIds = new Set([
+    config.multicaAgentId,
+    ...(config.multicaOperatorAgentId ? [config.multicaOperatorAgentId] : []),
+  ]);
+  const subtaskIssues = new Map<string, Awaited<ReturnType<typeof getIssue>>>();
+  if (config.multicaOperatorAgentId) {
+    const rootAgentId = state.issueAgentId ?? config.multicaAgentId;
+    const subPairs: Array<{ agentId: string; isOp: boolean }> = [];
+    if (rootAgentId !== config.multicaOperatorAgentId) subPairs.push({ agentId: config.multicaOperatorAgentId, isOp: true });
+    if (rootAgentId !== config.multicaAgentId) subPairs.push({ agentId: config.multicaAgentId, isOp: false });
+    for (const { agentId, isOp } of subPairs) {
+      let subId = isOp ? state.operatorIssueId : state.reviewerIssueId;
+      const creating = isOp ? state.operatorCreating : state.reviewerCreating;
+      const subScope = digest([config.multicaWorkspaceId, config.multicaProjectId, agentId].join(":"));
+      const subMarker = `<!-- relay-subtask:${subScope}:${digest(threadKey(event))} -->`;
+      if (!subId) {
+        const found = await findIssue(config, subMarker, fetchImpl, agentId, state.issueId);
+        if (found) {
+          const liveSub = await getIssue(config, found.id, fetchImpl);
+          if (
+            liveSub.assignee_id !== agentId ||
+            liveSub.parent_issue_id !== state.issueId ||
+            !liveSub.description?.startsWith(subMarker + "\n")
+          ) {
+            throw new Error("invalid_issue_scope");
+          }
+          subId = liveSub.id;
+          subtaskIssues.set(liveSub.id, liveSub);
+          if (isOp) { state.operatorIssueId = liveSub.id; state.operatorCreating = false; }
+          else { state.reviewerIssueId = liveSub.id; state.reviewerCreating = false; }
+          await save();
+        } else if (creating) {
+          throw new Error("cancellation_pending");
+        }
+      } else {
+        const sub = await getIssue(config, subId, fetchImpl);
+        if (
+          sub.assignee_id !== agentId ||
+          sub.parent_issue_id !== state.issueId ||
+          !sub.description?.startsWith(subMarker + "\n")
+        ) {
+          throw new Error("invalid_issue_scope");
+        }
+        subtaskIssues.set(sub.id, sub);
+      }
+    }
+  }
+  const cancelTargets = [
+    state.issueId,
+    ...[...subtaskIssues.keys()].filter((id) => id !== state.issueId),
+  ];
   if (cancellation.phase === "cancelling") {
-    const runs = await listIssueRuns(config, state.issueId, fetchImpl);
+    const runsByIssue = new Map<string, Awaited<ReturnType<typeof listIssueRuns>>>();
+    for (const targetIssueId of cancelTargets) {
+      runsByIssue.set(targetIssueId, await listIssueRuns(config, targetIssueId, fetchImpl));
+    }
+    const allRuns = [...runsByIssue.values()].flat();
     if (!cancellation.runIds) {
-      if (!runs.length) throw new Error("cancellation_pending");
-      const active = runs.filter(isActiveRun);
+      if (cancelTargets.some((id) => (runsByIssue.get(id)?.length ?? 0) === 0)) {
+        throw new Error("cancellation_pending");
+      }
+      const active = allRuns.filter(isActiveRun);
       if (!active.length) return finish("no_active_run");
-      if (active.some((run) => run.agent_id !== config.multicaAgentId))
+      if (active.some((run) => !validAgentIds.has(run.agent_id)))
         throw new Error("invalid_issue_scope");
       cancellation.runIds = active.map((run) => run.id);
       await save();
     }
+    if (cancelTargets.some((id) => id !== state.issueId && (runsByIssue.get(id)?.length ?? 0) === 0)) {
+      throw new Error("cancellation_pending");
+    }
     for (const id of cancellation.runIds) {
-      const run = runs.find((candidate) => candidate.id === id);
+      const run = allRuns.find((candidate) => candidate.id === id);
       if (!run) throw new Error("cancellation_run_missing");
       // 重试先读状态；只对仍活动的同一个 ID 重试，绝不重新抓取下一轮作为目标。
       if (isActiveRun(run))
-        await cancelIssueRun(config, state.issueId, id, fetchImpl);
+        await cancelIssueRun(config, run.issue_id, id, fetchImpl);
     }
-    const verified = await listIssueRuns(config, state.issueId, fetchImpl);
+    const verified: Awaited<ReturnType<typeof listIssueRuns>> = [];
+    for (const targetIssueId of cancelTargets) {
+      const targetRuns = await listIssueRuns(config, targetIssueId, fetchImpl);
+      if (targetRuns.length === 0) throw new Error("cancellation_pending");
+      verified.push(...targetRuns);
+    }
     const targets = cancellation.runIds.map((id) =>
       verified.find((run) => run.id === id),
     );
@@ -115,13 +186,18 @@ export async function cancelThread(
     if (!targets.some((run) => run!.status === "cancelled"))
       return finish("no_active_run");
     if (!state.reactionHistoryKnown) {
-      const source = readTaskEnvelope(issue.description!).eventPayload;
       const messages = [
-        source,
+        readTaskEnvelope(issue.description!).eventPayload,
         ...(
           await listRelayMessageContents(config, state.issueId, fetchImpl)
         ).map((content) => readTaskEnvelope(content).eventPayload),
       ];
+      for (const [subId, subIssue] of subtaskIssues.entries()) {
+        if (subIssue.description) messages.push(readTaskEnvelope(subIssue.description).eventPayload);
+        for (const content of await listRelayMessageContents(config, subId, fetchImpl)) {
+          messages.push(readTaskEnvelope(content).eventPayload);
+        }
+      }
       if (
         messages.some(
           (message) =>
@@ -147,11 +223,14 @@ export async function cancelThread(
     ];
     await save();
   }
-  if (
-    resumingCleanup &&
-    (await listIssueRuns(config, state.issueId, fetchImpl)).some(isActiveRun)
-  )
-    throw new Error("cancellation_new_run");
+  if (resumingCleanup) {
+    for (const targetIssueId of cancelTargets) {
+      const targetRuns = await listIssueRuns(config, targetIssueId, fetchImpl);
+      if (targetRuns.length === 0) throw new Error("cancellation_pending");
+      if (targetRuns.some(isActiveRun))
+        throw new Error("cancellation_new_run");
+    }
+  }
   if (!config.slackReactionToken) throw new Error("reaction_cleanup_failed");
   for (const ts of [...cancellation.remainingMessages!]) {
     await clearOwnSlackReactions(

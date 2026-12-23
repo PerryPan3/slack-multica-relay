@@ -9,6 +9,8 @@ const reasons: Record<string,string> = {
   model_turn_failed: '模型调用失败，需要检查私有运行诊断。',
   model_recovery_exhausted: '连接恢复后连续三次执行仍无法推进，已停止自动恢复；会话与审批记录已保留。',
   recovery_dispatch_unknown: '续接请求的提交结果无法确认，已停止重复提交；需要核对 Multica 执行记录。',
+  source_edited: '原 Slack 触发消息在执行期间被编辑，为避免答非所问已暂停回发，请核对最新消息决定是否重跑。',
+  source_identity_changed: '原 Slack 触发消息的来源/线程校验不一致，已拦截回发，请核对任务状态。',
   execution_failed: '执行中断，需要检查私有运行诊断和已有结果。',
 };
 

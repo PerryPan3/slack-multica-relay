@@ -3,9 +3,9 @@ import { DurableOutbox } from "./durable-outbox.js";
 import { businessPresentation, businessAllowed, type BusinessScope } from "./semantic-route.js";
 import { genericReviewReply, reviewPresentation, reviewStatistics } from "./github-review.js";
 import { compareTs } from "./context-envelope.js";
-import type { RelayConfig } from "./config.js";
+import { resolveOwnerId, type RelayConfig } from "./config.js";
 import { getIssue, listIssueRuns, findComment, type IssueRun } from "./multica-api.js";
-import { findTargetMention, allowedSourceApp, isSupportedMessage } from "./mentions.js";
+import { findTargetMention, allowedEventSource, isSupportedMessage } from "./mentions.js";
 import { readTaskEnvelope } from "./task-presentation.js";
 import {
   digest,
@@ -174,17 +174,21 @@ export async function deliverReply(
       "null",
   );
   const e: SlackThreadEvent | undefined = frozen?.eventPayload;
-  const [ownerId] = config.allowedSenderIds;
+  const ownerId = resolveOwnerId(config);
   const readToken = e && workerReadToken(e, config, channelToken);
+  const matchedIssue =
+    state?.issueId === job.issueId ||
+    (!!config.multicaOperatorAgentId &&
+      (state?.operatorIssueId === job.issueId || state?.reviewerIssueId === job.issueId));
   if (
     !e ||
     !readToken ||
-    state?.issueId !== job.issueId ||
+    !matchedIssue ||
     (state.cancellation && state.cancellation.phase !== "done") ||
     (state.ignoredThrough &&
       compareTs(e.messageTs, state.ignoredThrough) <= 0) ||
     e.teamId !== config.teamId ||
-    !allowedSourceApp(e.sourceAppId, config.allowedUserAppIds) ||
+    !allowedEventSource(e, config) ||
     config.allowAllSenders ||
     config.allowedSenderIds.size !== 1 ||
     !ownerId || !config.targetUserIds.has(ownerId) ||
@@ -195,13 +199,27 @@ export async function deliverReply(
   )
     return "reply_scope_rejected";
   const issue = await getIssue(config, job.issueId, send);
+  const issueAgentId = issue.assignee_id || config.multicaAgentId;
   if (
-    !issue.description?.startsWith(
-      "<!-- relay-thread:" + scope + ":" + job.thread + " -->\n",
-    )
+    config.multicaOperatorAgentId &&
+    issueAgentId === config.multicaOperatorAgentId &&
+    (e.senderUserId !== ownerId || !!e.sourceAppId || !!e.sourceBotId)
   )
     return "reply_scope_rejected";
-  const rootRequest = readTaskEnvelope(issue.description).eventPayload;
+  const issueScope = digest([config.multicaWorkspaceId, config.multicaProjectId, issueAgentId].join(":"));
+  const isRootIssue = job.issueId === state.issueId;
+  const validRootMarker =
+    isRootIssue &&
+    !issue.parent_issue_id &&
+    issue.description?.startsWith("<!-- relay-thread:" + scope + ":" + job.thread + " -->\n");
+  const validSubtaskMarker =
+    !isRootIssue &&
+    !!config.multicaOperatorAgentId &&
+    issue.parent_issue_id === state.issueId &&
+    issue.description?.startsWith("<!-- relay-subtask:" + issueScope + ":" + job.thread + " -->\n");
+  if (!validRootMarker && !validSubtaskMarker)
+    return "reply_scope_rejected";
+  const rootRequest = readTaskEnvelope(issue.description!).eventPayload;
   let trigger: string | undefined;
   if (digest(messageKey(rootRequest)) !== job.message) {
     trigger = (
@@ -216,7 +234,7 @@ export async function deliverReply(
   }
   const runs = (await listIssueRuns(config, job.issueId, send)).filter(
     (r) =>
-      r.agent_id === config.multicaAgentId &&
+      r.agent_id === issueAgentId &&
       (r.trigger_comment_id || undefined) === trigger,
   );
   const terminal = runs.filter((r) => r.status === "completed");
@@ -306,15 +324,27 @@ export async function deliverReply(
   const source = (await readThread(e.messageTs, e.messageTs)).find(
     (m) => m.ts === e.messageTs,
   );
-  if (
-    !source ||
+  let sourceReason: "source_deleted" | "source_edited" | "source_identity_changed" | undefined;
+  if (!source) {
+    sourceReason = "source_deleted";
+  } else if (
     (source.thread_ts || source.ts) !== e.threadTs ||
     source.user !== e.senderUserId ||
-    !isSupportedMessage({...source,type:'message',channel:e.channelId},config.allowedUserAppIds) ||
-    source.app_id !== e.sourceAppId ||
-    source.text !== e.text
-  )
+    !isSupportedMessage({...source,type:'message',channel:e.channelId},config.allowedUserAppIds,config.allowedUserBotGrants) ||
+    source.bot_id !== e.sourceBotId ||
+    source.app_id !== e.sourceAppId
+  ) {
+    sourceReason = "source_identity_changed";
+  } else if (source.text !== e.text) {
+    sourceReason = "source_edited";
+  }
+  if (sourceReason) {
+    console.warn("relay_source_changed", { reason: sourceReason, issueId: job.issueId, message: job.message });
+    if (sourceReason !== "source_deleted" && ownerChannel) {
+      await notifyOwnerFailure(e, job.message, sourceReason, ownerChannel, config, send);
+    }
     return "source_changed";
+  }
   const review = reviewPresentation(output, frozen.context?.githubReviewTicket, reviewKey);
   if ((output.startsWith("relay-review/") || output.startsWith("relay-agent/")) && !review) return "invalid_review_receipt";
   const business = businessPresentation(output, frozen.context?.githubReviewTicket, reviewKey);

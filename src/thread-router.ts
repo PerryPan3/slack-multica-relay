@@ -1,3 +1,4 @@
+import { DEFAULT_USER_BOT_TURNS, resolveTargetAgent } from "./config.js";
 import { Buffer } from 'node:buffer';
 import {formatTaskTitle,formatTaskDescription,readTaskEnvelope} from './task-presentation.js';
 import { createHash, randomUUID } from "node:crypto";
@@ -35,10 +36,15 @@ export interface SlackThreadEvent {
   filesTruncated?: boolean;
   sourceFingerprint?: string;
   sourceAppId?: string;
+  sourceBotId?: string;
   operation?: "dispatch" | "cancel";
 }
 export interface ThreadRouterConfig extends ApiConfig {
   durableScheduler?: boolean;
+  nativeMulticaReplies?: boolean;
+  relayOwnerSlackUserId?: string;
+  allowedSenderIds?: ReadonlySet<string>;
+  maxUserBotTurnsPerThread?: number;
   store: ThreadStore;
   readContext: (event: SlackThreadEvent, options?: ContextReadOptions) => Promise<ThreadContext>;
   slackReactionToken?: string;
@@ -48,15 +54,26 @@ export interface ThreadState {
   version: 2;
   rootMessageKey: string;
   issueId?: string;
+  issueAgentId?: string;
   creating: boolean;
+  operatorIssueId?: string;
+  operatorRootMessageKey?: string;
+  operatorCreating?: boolean;
+  reviewerIssueId?: string;
+  reviewerRootMessageKey?: string;
+  reviewerCreating?: boolean;
   lastMessageTs?: string;
   ignoredThrough?: string;
+  botTurns?: string[];
+  pendingBotTurns?: string[];
   reactionMessages?: string[];
   reactionHistoryKnown?: boolean;
   cancellation?: CancellationState;
 }
 interface MessageState {
   phase: "writing" | "done" | "rejected";
+  issueId?: string;
+  agentId?: string;
 }
 export interface ThreadRouteResult {
   action:
@@ -79,19 +96,54 @@ export function digest(value: string): string {
   return createHash("sha256").update(value).digest("hex");
 }
 
+function relayScope(config: ApiConfig): string {
+  return digest([config.multicaWorkspaceId, config.multicaProjectId, config.multicaAgentId].join(":"));
+}
+
+function threadStoreKey(scope: string, event: SlackThreadEvent): string {
+  return `relay:${scope}:thread:${digest(threadKey(event))}`;
+}
+
+function parseThreadState(raw: string): ThreadState {
+  let state: ThreadState;
+  try {
+    state = JSON.parse(raw);
+  } catch {
+    throw new Error("invalid_thread_state");
+  }
+  if (state?.version !== 2 || typeof state.rootMessageKey !== "string" || typeof state.creating !== "boolean")
+    throw new Error("invalid_thread_state");
+  return state;
+}
+
+function botTurnLimitReached(state: ThreadState, ts: string, limit = DEFAULT_USER_BOT_TURNS): boolean {
+  const turns = new Set<string>();
+  for (const list of [state.botTurns, state.pendingBotTurns]) {
+    if (list === undefined) continue;
+    if (!Array.isArray(list) || !list.every(timestampValid)) throw new Error("invalid_thread_state");
+    for (const turn of list) turns.add(turn);
+  }
+  return !turns.has(ts) && turns.size >= limit;
+}
+
+// Durable ingress can skip known excess jobs. Only the check under the thread lock is authoritative.
+export async function botTurnLimitAtIngress(
+  event: SlackThreadEvent, config: ApiConfig & { maxUserBotTurnsPerThread?: number }, store: ThreadStore,
+): Promise<boolean> {
+  const raw = await store.get(threadStoreKey(relayScope(config), event));
+  if (!raw) return false;
+  const state = parseThreadState(raw);
+  // A concurrent POST may still be rejected. Leave pending slots to the locked consumer.
+  return botTurnLimitReached({ ...state, pendingBotTurns: undefined }, event.messageTs, config.maxUserBotTurnsPerThread);
+}
+
 export async function routeSlackThreadEvent(
   event: SlackThreadEvent,
   config: ThreadRouterConfig,
   fetchImpl: typeof fetch = fetch,
 ): Promise<ThreadRouteResult> {
-  const scope = digest(
-    config.multicaWorkspaceId +
-      ":" +
-      config.multicaProjectId +
-      ":" +
-      config.multicaAgentId,
-  );
-  const key = `relay:${scope}:thread:${digest(threadKey(event))}`;
+  const scope = relayScope(config);
+  const key = threadStoreKey(scope, event);
   const msgKey = `relay:${scope}:message:${digest(messageKey(event))}`;
   const lockKey = key + ":lock",
     owner = randomUUID();
@@ -99,24 +151,15 @@ export async function routeSlackThreadEvent(
     throw new Error("thread_lock_busy");
   try {
     const raw = await config.store.get(key);
-    let state: ThreadState;
-    if (raw) {
-      state = JSON.parse(raw) as ThreadState;
-      if (
-        state.version !== 2 ||
-        typeof state.rootMessageKey !== "string" ||
-        typeof state.creating !== "boolean"
-      )
-        throw new Error("invalid_thread_state");
-    } else
-      state = {
-        version: 2,
-        rootMessageKey: messageKey(event),
-        creating: false,
-      };
+    const state: ThreadState = raw ? parseThreadState(raw) : {
+      version: 2,
+      rootMessageKey: messageKey(event),
+      creating: false,
+    };
     const marker = `<!-- relay-thread:${scope}:${digest(threadKey(event))} -->`;
     const save = () =>
       config.store.set(key, JSON.stringify(state), STATE_TTL_SECONDS);
+    if (event.sourceBotId && event.operation === "cancel") return { action: "ignored" };
     if (event.operation === "cancel")
       return await cancelThread(event, state, marker, config, save, fetchImpl);
     if (state.cancellation && state.cancellation.phase !== "done") {
@@ -132,6 +175,24 @@ export async function routeSlackThreadEvent(
       compareTs(event.messageTs, state.ignoredThrough) <= 0
     )
       return { action: "ignored", issueId: state.issueId };
+    if (event.sourceBotId && botTurnLimitReached(state, event.messageTs, config.maxUserBotTurnsPerThread))
+      throw new Error("bot_turn_limit_reached");
+
+    // Reserve before POST so a lost response cannot let another message take the last turn.
+    // Only a definite rejection frees it. A retry confirms the same timestamp via its marker.
+    const reserveBotTurn = () => {
+      if (!event.sourceBotId) return;
+      state.pendingBotTurns ??= [];
+      if (!state.pendingBotTurns.includes(event.messageTs)) state.pendingBotTurns.push(event.messageTs);
+    };
+    const settleBotTurn = (persisted: boolean) => {
+      if (!event.sourceBotId) return;
+      state.pendingBotTurns = state.pendingBotTurns?.filter(ts => ts !== event.messageTs);
+      if (persisted) {
+        state.botTurns ??= [];
+        if (!state.botTurns.includes(event.messageTs)) state.botTurns.push(event.messageTs);
+      }
+    };
     state.lastMessageTs = maxTimestamp(state.lastMessageTs, event.messageTs);
     // 保存触发消息，再尝试外部写入，取消恢复才能找到响应丢失的消息。
     state.reactionMessages ??= raw
@@ -142,6 +203,7 @@ export async function routeSlackThreadEvent(
     await save();
     const finish = async (
       action: "created" | "comment_persisted" | "duplicate",
+      targetIssueId: string | undefined = state.issueId,
     ): Promise<ThreadRouteResult> => {
       // 添加和取消清理共用线程锁，避免迟到的启动 reaction 出现在已取消任务上。
       if (config.slackReactionToken && config.slackReactionName) {
@@ -160,8 +222,9 @@ export async function routeSlackThreadEvent(
           });
         }
       }
-      return { action, issueId: state.issueId };
+      return { action, issueId: targetIssueId };
     };
+    const target = resolveTargetAgent(event, config);
     const selectionKey = key + ':sent-context-index';
     type SelectionIndex = { version: 3; cutoffTs: string; initialContext: ThreadContext; request: SlackThreadEvent };
     let recoveredDescription: string | undefined;
@@ -173,7 +236,7 @@ export async function routeSlackThreadEvent(
       if(old&&compareTs(JSON.parse(old).cutoffTs,next.cutoffTs)>=0)return;
       await config.store.set(selectionKey,pending,24*60*60);
     };
-    const prepare = async (): Promise<string> => {
+    const prepare = async (parentIssueId?: string): Promise<string> => {
       const preparedKey = msgKey + ':envelope';
       const frozen = await config.store.get(preparedKey);
       if (frozen) {
@@ -198,6 +261,29 @@ export async function routeSlackThreadEvent(
           const item=readTaskEnvelope(content);
           if(threadKey(item.eventPayload)!==threadKey(event)||!content.startsWith(`<!-- relay-message:${digest(messageKey(item.eventPayload))} -->\n`))continue;
           history.push(item);
+        }
+        if (config.multicaOperatorAgentId) {
+          const rootAgent = state.issueAgentId ?? config.multicaAgentId;
+          const candidateSubAgents = [config.multicaOperatorAgentId, config.multicaAgentId].filter(id => id !== rootAgent);
+          for (const subAgentId of candidateSubAgents) {
+            const subScope = digest([config.multicaWorkspaceId, config.multicaProjectId, subAgentId].join(":"));
+            const subMarker = `<!-- relay-subtask:${subScope}:${digest(threadKey(event))} -->`;
+            const cachedSubId = subAgentId === config.multicaOperatorAgentId ? state.operatorIssueId : state.reviewerIssueId;
+            const subIssue = cachedSubId
+              ? await getIssue(config, cachedSubId, fetchImpl)
+              : await findIssue(config, subMarker, fetchImpl, subAgentId, state.issueId);
+            if (!subIssue) continue;
+            if (!subIssue.description?.startsWith(subMarker + "\n") || subIssue.parent_issue_id !== state.issueId) {
+              throw new Error("invalid_issue_scope");
+            }
+            const subFirst = readTaskEnvelope(subIssue.description);
+            if (threadKey(subFirst.eventPayload) === threadKey(event)) history.push(subFirst);
+            for (const content of await listRelayMessageContents(config, subIssue.id, fetchImpl)) {
+              const item = readTaskEnvelope(content);
+              if (threadKey(item.eventPayload) !== threadKey(event) || !content.startsWith(`<!-- relay-message:${digest(messageKey(item.eventPayload))} -->\n`)) continue;
+              history.push(item);
+            }
+          }
         }
         const previous=history.filter(item=>compareTs(item.eventPayload.messageTs,event.messageTs)<0)
           .sort((a,b)=>compareTs(b.eventPayload.messageTs,a.eventPayload.messageTs))[0];
@@ -247,7 +333,7 @@ export async function routeSlackThreadEvent(
         anchor.replies.messages.sort((a,b)=>compareTs(a.ts,b.ts));
       }
       const agentConfigStartedAt=Date.now();
-      const replyContext=await getSlackReplyContext(config,fetchImpl);
+      const replyContext=await getSlackReplyContext(config,fetchImpl,target.agentId);
       const agentConfigMs=Date.now()-agentConfigStartedAt;
       const assemblyStart=Date.now();
       // First nearby discussion is immutable background; no unrelated new timeline on follow-up.
@@ -257,7 +343,7 @@ export async function routeSlackThreadEvent(
         selected.selection={mode:'focused',baseline:baseline?'available':'unavailable',omittedRoots:0,omittedCurrentReplies:0};
         if(anchor?.replies&&baseline)anchor.replies.messages=anchor.replies.messages.filter(m=>compareTs(m.ts,baseline.cutoffTs)>=0||m.change==='referenced'||m.change==='context');
       }
-      const body=buildEnvelope(event,selected,replyContext);
+      const body=buildEnvelope(event,selected,replyContext,{nativeReplies:config.nativeMulticaReplies,parentIssueId});
       const output=JSON.parse(body).context as ThreadContext;
       const delivered=output.timeline.messages;
       const count=(roots:ThreadContext['timeline']['messages'])=>roots.length+roots.reduce((n,m)=>n+(m.replies?.messages.length??0),0);
@@ -289,33 +375,54 @@ export async function routeSlackThreadEvent(
       // result is unknown must never be repeated blindly.
       const existing = await findIssue(config, marker, fetchImpl);
       if (existing) {
-        state.issueId = existing.id;
-        recoveredDescription=existing.description??undefined;
-        if (!raw) {
-          const original = readTaskEnvelope(existing.description!);
-          if (
-            !original.eventPayload ||
-            threadKey(original.eventPayload) !== threadKey(event)
-          )
-            throw new Error("invalid_thread_state");
-          state.rootMessageKey = messageKey(original.eventPayload);
-          if (!state.reactionMessages!.includes(original.eventPayload.messageTs))
-            state.reactionMessages!.push(original.eventPayload.messageTs);
+        const authoritative = config.multicaOperatorAgentId
+          ? await getIssue(config, existing.id, fetchImpl)
+          : existing;
+        if (config.multicaOperatorAgentId && (authoritative.parent_issue_id || !authoritative.description?.startsWith(marker + "\n"))) {
+          throw new Error("invalid_issue_scope");
         }
+        state.issueId = authoritative.id;
+        state.issueAgentId = authoritative.assignee_id ?? config.multicaAgentId;
+        recoveredDescription = authoritative.description ?? undefined;
+        const original = readTaskEnvelope(authoritative.description!);
+        if (
+          !original.eventPayload ||
+          threadKey(original.eventPayload) !== threadKey(event)
+        )
+          throw new Error("invalid_thread_state");
+        state.rootMessageKey = messageKey(original.eventPayload);
+        if (!state.reactionMessages!.includes(original.eventPayload.messageTs))
+          state.reactionMessages!.push(original.eventPayload.messageTs);
       } else {
         if (state.creating) throw new Error("ambiguous_issue_create");
         const envelope = await prepare();
+        const description = formatTaskDescription(envelope, marker);
         state.rootMessageKey = messageKey(event);
         state.creating = true;
-        await config.store.set(key, JSON.stringify(state), STATE_TTL_SECONDS);
+        reserveBotTurn();
+        await save();
         try {
           const created = await createIssue(
             config,
             formatTaskTitle(event,scope),
-            formatTaskDescription(envelope,marker),
+            description,
             fetchImpl,
+            { assigneeId: target.agentId },
           );
           state.issueId = created.id;
+          state.issueAgentId = created.assignee_id ?? target.agentId;
+          // 409 recovery or dual-role create must carry a valid persisted description belonging to this thread.
+          if (config.multicaOperatorAgentId && !created.description) {
+            throw new Error("invalid_thread_state");
+          }
+          if (created.description) {
+            if (!created.description.startsWith(marker + "\n")) throw new Error("invalid_thread_state");
+            const actualRoot = readTaskEnvelope(created.description).eventPayload;
+            if (!actualRoot || threadKey(actualRoot) !== threadKey(event)) throw new Error("invalid_thread_state");
+            state.rootMessageKey = messageKey(actualRoot);
+            if (!state.reactionMessages!.includes(actualRoot.messageTs))
+              state.reactionMessages!.push(actualRoot.messageTs);
+          }
           state.reactionHistoryKnown = true;
         } catch (error) {
           // Definite request rejection permits a later retry; 5xx/transport or
@@ -326,54 +433,196 @@ export async function routeSlackThreadEvent(
             error.status < 500
           ) {
             state.creating = false;
-            await config.store.set(
-              key,
-              JSON.stringify(state),
-              STATE_TTL_SECONDS,
-            );
+            settleBotTurn(false);
+            await save();
           }
           throw error;
         }
       }
       state.creating = false;
-      await config.store.set(key, JSON.stringify(state), STATE_TTL_SECONDS);
+      if (messageKey(event) === state.rootMessageKey) settleBotTurn(true);
+      await save();
+    } else if (config.multicaOperatorAgentId) {
+      // In dual-role mode, always verify live root assignee to prevent stale-cache cross-role delivery (B3).
+      const liveRoot = await getIssue(config, state.issueId, fetchImpl);
+      if (!liveRoot.description?.startsWith(marker + "\n")) throw new Error("invalid_issue_scope");
+      const liveAgentId = liveRoot.assignee_id ?? config.multicaAgentId;
+      recoveredDescription = liveRoot.description;
+      if (state.issueAgentId !== liveAgentId) {
+        state.issueAgentId = liveAgentId;
+        await save();
+      }
     }
     const previous = await config.store.get(msgKey);
-    if (previous && (JSON.parse(previous) as MessageState).phase === "done")
-      return await finish("duplicate");
+    const previousState = previous ? (JSON.parse(previous) as MessageState) : undefined;
+    const rootAgentId = state.issueAgentId ?? config.multicaAgentId;
+    const useSubtask = !!config.multicaOperatorAgentId && target.agentId !== rootAgentId;
+    const subtaskScope = useSubtask
+      ? digest([config.multicaWorkspaceId, config.multicaProjectId, target.agentId].join(":"))
+      : "";
+    const subtaskMarker = useSubtask
+      ? `<!-- relay-subtask:${subtaskScope}:${digest(threadKey(event))} -->`
+      : "";
+    if (previousState?.phase === "done") {
+      let doneIssueId = previousState.issueId;
+      if (useSubtask) {
+        const isOp = target.role === "operator";
+        const cached = isOp ? state.operatorIssueId : state.reviewerIssueId;
+        if (!cached) {
+          const recoveredSub = await findIssue(config, subtaskMarker, fetchImpl, target.agentId, state.issueId);
+          if (recoveredSub) {
+            const liveSub = await getIssue(config, recoveredSub.id, fetchImpl);
+            if (
+              liveSub.assignee_id !== target.agentId ||
+              liveSub.parent_issue_id !== state.issueId ||
+              !liveSub.description?.startsWith(subtaskMarker + "\n")
+            ) {
+              throw new Error("invalid_issue_scope");
+            }
+            if (isOp) state.operatorIssueId = liveSub.id;
+            else state.reviewerIssueId = liveSub.id;
+            await save();
+            doneIssueId ??= liveSub.id;
+          }
+        } else {
+          doneIssueId ??= cached;
+        }
+      } else {
+        doneIssueId ??= state.issueId;
+      }
+      if (!doneIssueId) throw new Error("invalid_thread_state");
+      return await finish("duplicate", doneIssueId);
+    }
     if (messageKey(event) === state.rootMessageKey) {
       await advanceSelection();
       await config.store.set(
         msgKey,
-        JSON.stringify({ phase: "done" }),
+        JSON.stringify({ phase: "done", issueId: state.issueId, agentId: rootAgentId }),
         STATE_TTL_SECONDS,
       );
-      return await finish("created");
+      return await finish("created", state.issueId);
+    }
+    let deliveryIssueId = state.issueId!;
+    if (useSubtask) {
+      const isOperatorSubtask = target.role === "operator";
+      let subtaskId = isOperatorSubtask ? state.operatorIssueId : state.reviewerIssueId;
+      let subtaskRootKey = isOperatorSubtask ? state.operatorRootMessageKey : state.reviewerRootMessageKey;
+      const subtaskCreating = isOperatorSubtask ? state.operatorCreating : state.reviewerCreating;
+      if (!subtaskId) {
+        const existingSub = await findIssue(config, subtaskMarker, fetchImpl, target.agentId, state.issueId);
+        if (existingSub) {
+          // Verify live subtask via GET so a stale search index cannot route to a reassigned/reparented subtask (B3).
+          const liveSub = await getIssue(config, existingSub.id, fetchImpl);
+          if (
+            liveSub.assignee_id !== target.agentId ||
+            liveSub.parent_issue_id !== state.issueId ||
+            !liveSub.description?.startsWith(subtaskMarker + "\n")
+          ) {
+            throw new Error("invalid_issue_scope");
+          }
+          subtaskId = liveSub.id;
+          const originalSub = readTaskEnvelope(liveSub.description);
+          if (!originalSub.eventPayload || threadKey(originalSub.eventPayload) !== threadKey(event))
+            throw new Error("invalid_thread_state");
+          subtaskRootKey = messageKey(originalSub.eventPayload);
+        } else {
+          if (subtaskCreating) throw new Error("ambiguous_issue_create");
+          const envelope = await prepare(state.issueId);
+          const description = formatTaskDescription(envelope, subtaskMarker);
+          if (isOperatorSubtask) {
+            state.operatorRootMessageKey = messageKey(event);
+            state.operatorCreating = true;
+          } else {
+            state.reviewerRootMessageKey = messageKey(event);
+            state.reviewerCreating = true;
+          }
+          reserveBotTurn();
+          await save();
+          try {
+            const createdSub = await createIssue(
+              config,
+              formatTaskTitle(event, subtaskScope),
+              description,
+              fetchImpl,
+              { assigneeId: target.agentId, parentIssueId: state.issueId },
+            );
+            subtaskId = createdSub.id;
+            subtaskRootKey = messageKey(event);
+            if (!createdSub.description || !createdSub.description.startsWith(subtaskMarker + "\n")) {
+              throw new Error("invalid_thread_state");
+            }
+            const actualSubRoot = readTaskEnvelope(createdSub.description).eventPayload;
+            if (!actualSubRoot || threadKey(actualSubRoot) !== threadKey(event)) throw new Error("invalid_thread_state");
+            subtaskRootKey = messageKey(actualSubRoot);
+          } catch (error) {
+            if (error instanceof ApiError && error.status >= 400 && error.status < 500) {
+              if (isOperatorSubtask) state.operatorCreating = false;
+              else state.reviewerCreating = false;
+              settleBotTurn(false);
+              await save();
+            }
+            throw error;
+          }
+        }
+        if (isOperatorSubtask) {
+          state.operatorIssueId = subtaskId;
+          state.operatorRootMessageKey = subtaskRootKey;
+          state.operatorCreating = false;
+        } else {
+          state.reviewerIssueId = subtaskId;
+          state.reviewerRootMessageKey = subtaskRootKey;
+          state.reviewerCreating = false;
+        }
+        if (messageKey(event) === subtaskRootKey) settleBotTurn(true);
+        await save();
+      } else {
+        // Verify cached subtask still belongs to this parent, thread, and target agent (B3/M3).
+        const liveSub = await getIssue(config, subtaskId, fetchImpl);
+        if (
+          liveSub.assignee_id !== target.agentId ||
+          liveSub.parent_issue_id !== state.issueId ||
+          !liveSub.description?.startsWith(subtaskMarker + "\n")
+        ) {
+          throw new Error("invalid_issue_scope");
+        }
+      }
+      deliveryIssueId = subtaskId;
+      if (messageKey(event) === subtaskRootKey) {
+        await advanceSelection();
+        await config.store.set(
+          msgKey,
+          JSON.stringify({ phase: "done", issueId: deliveryIssueId, agentId: target.agentId }),
+          STATE_TTL_SECONDS,
+        );
+        return await finish("created", deliveryIssueId);
+      }
     }
     const messageMarker = `<!-- relay-message:${digest(messageKey(event))} -->`;
     const existingComment = await findComment(
       config,
-      state.issueId,
+      deliveryIssueId,
       messageMarker,
       fetchImpl,
     );
     if (!existingComment) {
-      if (
-        previous &&
-        (JSON.parse(previous) as MessageState).phase === "writing"
-      )
+      if (previousState?.phase === "writing")
         throw new Error("ambiguous_comment_create");
-      const envelope = await prepare();
+      const envelope = await prepare(useSubtask ? state.issueId : undefined);
+      const content = formatTaskDescription(envelope, messageMarker, true);
+      if (event.sourceBotId) {
+        reserveBotTurn();
+        await save();
+      }
       await config.store.set(
         msgKey,
-        JSON.stringify({ phase: "writing" }),
+        JSON.stringify({ phase: "writing", issueId: deliveryIssueId, agentId: target.agentId }),
         STATE_TTL_SECONDS,
       );
       try {
         await createComment(
           config,
-          state.issueId,
-          formatTaskDescription(envelope,messageMarker,true),
+          deliveryIssueId,
+          content,
           fetchImpl,
         );
       } catch (error) {
@@ -383,22 +632,31 @@ export async function routeSlackThreadEvent(
           error instanceof ApiError &&
           error.status >= 400 &&
           error.status < 500
-        )
+        ) {
           await config.store.set(
             msgKey,
             JSON.stringify({ phase: "rejected" }),
             STATE_TTL_SECONDS,
           );
+          if (event.sourceBotId) {
+            settleBotTurn(false);
+            await save();
+          }
+        }
         throw error;
       }
+    }
+    if (event.sourceBotId) {
+      settleBotTurn(true);
+      await save();
     }
     await advanceSelection();
     await config.store.set(
       msgKey,
-      JSON.stringify({ phase: "done" }),
+      JSON.stringify({ phase: "done", issueId: deliveryIssueId, agentId: target.agentId }),
       STATE_TTL_SECONDS,
     );
-    return await finish("comment_persisted");
+    return await finish("comment_persisted", deliveryIssueId);
   } finally {
     await config.store.releaseIfOwner(lockKey, owner);
   }

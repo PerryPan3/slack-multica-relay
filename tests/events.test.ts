@@ -1,6 +1,8 @@
 import { createHmac } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { acceptSlack, consumeQueue, consumerFailure, recoverConfiguredMessages } from "../src/http.js";
+import { digest } from "../src/thread-router.js";
+import { loadRelayConfig } from "../src/config.js";
 import { readContext } from "../src/slack-context.js";
 import { messageFingerprint } from "../src/context-envelope.js";
 vi.mock("@upstash/qstash", () => ({
@@ -56,6 +58,139 @@ const event = {
   text: "<@U1> test",
 };
 afterEach(() => vi.restoreAllMocks());
+describe("scoped user-bot admission", () => {
+  const grant = "U2:ABOTAPP:BBOTID";
+  const settings = { ...env, SLACK_ALLOWED_SENDER_IDS: "U1", SLACK_CHANNEL_SENDER_GRANTS: "C1:U2",
+    SLACK_ALLOWED_USER_BOT_GRANTS: grant };
+  const bot = { ...event, app_id: "ABOTAPP", bot_id: "BBOTID", subtype: null,
+    bot_profile: { id: "BBOTID", app_id: "ABOTAPP" }, blocks: [{ block_id: "ordinary" }] };
+  const queued = { teamId: "T1", channelId: "C1", senderUserId: "U2", messageTs: event.ts,
+    threadTs: event.ts, text: event.text, mention: { type: "user", id: "U1" },
+    sourceAppId: bot.app_id, sourceBotId: bot.bot_id };
+  const delivery = (body: unknown) => new Request(env.RELAY_CONSUMER_URL, { method: "POST", body: JSON.stringify(body) });
+
+  it("defaults to no bot grants and two turns, and parses exact triples", () => {
+    expect(loadRelayConfig(env)).toMatchObject({ allowedUserBotGrants: new Set(), maxUserBotTurnsPerThread: 2 });
+    expect(loadRelayConfig({ ...env, SLACK_ALLOWED_USER_BOT_GRANTS: " " }).allowedUserBotGrants).toEqual(new Set());
+    expect(loadRelayConfig({ ...env, SLACK_ALLOWED_USER_BOT_GRANTS: grant + ", U3:A3:B3",
+      SLACK_USER_BOT_MAX_TURNS_PER_THREAD: "1" })).toMatchObject({
+        allowedUserBotGrants: new Set([grant, "U3:A3:B3"]), maxUserBotTurnsPerThread: 1 });
+  });
+  it.each(["U2:A1", "X2:A1:B1", "U2:X1:B1", "U2:A1:X1", "U2:A1:B", "u2:A1:B1",
+    "U2:A1:B1:extra", "U2:A1:B1,", grant + ",,U3:A3:B3", "all"])("rejects invalid grant %s", value => {
+    expect(() => loadRelayConfig({ ...env, SLACK_ALLOWED_USER_BOT_GRANTS: value })).toThrow("invalid_identifier");
+  });
+  it.each(["", "0", "-1", "1.5", "NaN", "1e2", "9007199254740992"])("rejects invalid limit %s", value => {
+    expect(() => loadRelayConfig({ ...env, SLACK_USER_BOT_MAX_TURNS_PER_THREAD: value })).toThrow("invalid_configuration");
+  });
+  it("projects the exact triple without trusting the whole app or copying the profile", async () => {
+    for (const bot_profile of [bot.bot_profile, undefined, {}]) {
+      const send = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ messageId: "queued" }));
+      const response = await acceptSlack(request({ ...bot, bot_profile }), settings, send);
+      expect(await response.json()).toMatchObject({ action: "accepted" });
+      const payload = JSON.parse(String(send.mock.calls[0]![1]?.body));
+      expect(payload).toMatchObject(queued);
+      expect(payload).not.toHaveProperty("bot_profile");
+    }
+  });
+  it("rejects mismatched identities, profiles, bot subtypes, edits and delivery echoes", async () => {
+    const send = vi.fn<typeof fetch>();
+    for (const change of [{ user: "U3" }, { user: undefined }, { app_id: "AX" }, { app_id: undefined },
+      { bot_id: "BX" }, { bot_id: undefined }, { bot_profile: { id: "BX" } }, { bot_profile: { app_id: "AX" } },
+      { bot_profile: null }, { bot_profile: [] }, { bot_profile: "bad" }, { subtype: "bot_message" },
+      { subtype: "message_changed" }, { subtype: "message_deleted" }, { blocks: [...bot.blocks, { block_id: "relay-delivery-x" }] }]) {
+      await acceptSlack(request({ ...bot, ...change }), { ...env, SLACK_ALLOWED_USER_APP_IDS: bot.app_id,
+        SLACK_ALLOWED_USER_BOT_GRANTS: grant }, send);
+    }
+    await acceptSlack(request(bot), { ...env, SLACK_ALLOWED_USER_APP_IDS: bot.app_id }, send);
+    await acceptSlack(request({ ...event, app_id: bot.app_id }), settings, send);
+    expect(send).not.toHaveBeenCalled();
+  });
+  it("keeps channel and sender restrictions, including target owners, on ingress and consumption", async () => {
+    const send = vi.fn<typeof fetch>();
+    for (const change of [{ SLACK_ALLOWED_CHANNEL_IDS: "C2", SLACK_ALLOWED_SENDER_IDS: "all" },
+      { SLACK_CHANNEL_SENDER_GRANTS: "C2:U2" }, { SLACK_BLOCKED_CHANNEL_IDS: "C1" },
+      { SLACK_BLOCKED_SENDER_IDS: "U2" }, { SLACK_TARGET_USER_IDS: "U1,U2" },
+      { SLACK_ALLOWED_USER_BOT_GRANTS: "", SLACK_ALLOWED_USER_APP_IDS: bot.app_id }]) {
+      const policy = { ...settings, ...change };
+      expect(await (await acceptSlack(request(bot), policy, send)).json()).toMatchObject({ action: "ignored" });
+      expect(await (await consumeQueue(delivery(queued), policy, send)).json()).toEqual({ action: "ignored", reason: "policy_changed" });
+    }
+    for (const change of [{ sourceAppId: undefined }, { sourceAppId: "AX" }, { sourceBotId: "BX" }]) {
+      expect(await (await consumeQueue(delivery({ ...queued, ...change }), settings, send)).json())
+        .toEqual({ action: "ignored", reason: "policy_changed" });
+    }
+    for (const sourceBotId of [null, "B", "X1", 123]) {
+      expect(await (await consumeQueue(delivery({ ...queued, sourceBotId }), settings, send)).json())
+        .toEqual({ action: "rejected", error: "invalid_event", retryable: false });
+    }
+    expect(send).not.toHaveBeenCalled();
+  });
+  it("skips excess durable work at ingress and permanently rejects it under the consumer lock", async () => {
+    const key = "relay:" + digest("ws:project:agent") + ":thread:" + digest("T1:C1:" + event.ts);
+    const state = { version: 2, creating: false, rootMessageKey: "T1:C1:" + event.ts, botTurns: [event.ts] };
+    const jobs: unknown[] = [];
+    const send = vi.fn<typeof fetch>(async (url, init) => {
+      expect(String(url)).toBe(env.KV_REST_API_URL);
+      const command = JSON.parse(String(init?.body));
+      if (command[0] === "GET") {
+        expect(command[1]).toBe(key);
+        return Response.json({ result: JSON.stringify(state) });
+      }
+      if (command[0] === "SET") {
+        expect(command[1]).toBe(key + ":lock");
+        return Response.json({ result: "OK" });
+      }
+      if (command[0] === "EVAL" && command[2] === "2") jobs.push(JSON.parse(command[5]).payload);
+      return Response.json({ result: 1 });
+    });
+    const limited = { ...settings, SLACK_USER_BOT_MAX_TURNS_PER_THREAD: "1" };
+    const durable = { ...limited, RELAY_DURABLE_SCHEDULER: "true" };
+    const next = { ...bot, thread_ts: event.ts, ts: "102.000001" };
+    expect(await (await acceptSlack(request(next), durable, send)).json())
+      .toEqual({ action: "ignored", reason: "bot_turn_limit_reached" });
+    expect(await (await acceptSlack(request(bot), durable, send)).json()).toMatchObject({ action: "accepted" });
+    expect(jobs).toMatchObject([queued]);
+    const result = await consumeQueue(delivery({ ...queued, messageTs: next.ts }), limited, send);
+    expect(result.status).toBe(200);
+    expect(await result.json()).toEqual({ action: "rejected", error: "bot_turn_limit_reached", retryable: false });
+    const revoked = await consumeQueue(delivery(queued), { ...durable, SLACK_ALLOWED_USER_BOT_GRANTS: "" }, send);
+    expect(await revoked.json()).toEqual({ action: "ignored", reason: "policy_changed" });
+    expect(jobs).toHaveLength(1);
+    state.botTurns = ["invalid"];
+    expect(await (await acceptSlack(request(next), durable, send)).json())
+      .toEqual({ action: "rejected", error: "invalid_thread_state", retryable: false });
+    Object.assign(state, { botTurns: [], pendingBotTurns: [event.ts] });
+    expect(await (await acceptSlack(request(next), durable, send)).json()).toMatchObject({ action: "accepted" });
+    expect(jobs).toHaveLength(2);
+  });
+  it("preserves bot identity when recovering a missed event", async () => {
+    const jobs: unknown[] = [];
+    const send: typeof fetch = async (url, init) => {
+      if (String(url).includes("conversations.history")) return Response.json({ ok: true, messages: [bot] });
+      const command = JSON.parse(String(init?.body));
+      if (command[0] === "EVAL") jobs.push(JSON.parse(command[5]).payload);
+      return Response.json({ result: command[0] === "GET" ? null : 1 });
+    };
+    const recovery = { ...settings, SLACK_CHANNEL_READ_TOKEN: "test", RELAY_RECOVERY_MESSAGES: "C1:" + event.ts };
+    await recoverConfiguredMessages(recovery, send);
+    await expect(recoverConfiguredMessages({ ...recovery, SLACK_ALLOWED_USER_BOT_GRANTS: "" }, send))
+      .rejects.toThrow("recovery_source_rejected");
+    expect(jobs).toMatchObject([queued]);
+  });
+  it("never lets bots cancel, even with an owner triple", async () => {
+    const send = vi.fn<typeof fetch>();
+    for (const user of ["U1", "U2"]) {
+      const policy = { ...settings, SLACK_ALLOWED_USER_BOT_GRANTS: grant + ",U1:ABOTAPP:BBOTID" };
+      const text = "<@U1> cancel";
+      expect(await (await acceptSlack(request({ ...bot, user, text }), policy, send)).json()).toMatchObject({ action: "ignored" });
+      expect(await (await consumeQueue(delivery({ ...queued, senderUserId: user, text, operation: "cancel" }), policy, send)).json())
+        .toMatchObject({ action: "ignored" });
+    }
+    expect(send).not.toHaveBeenCalled();
+  });
+});
+
 describe("durable admission", () => {
   it('moves existing verified QStash deliveries into durable storage without executing them',async()=>{
     const send=vi.fn<typeof fetch>(async(url,init)=>{

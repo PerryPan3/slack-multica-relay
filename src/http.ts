@@ -3,19 +3,20 @@ import { routeTicket } from "./semantic-route.js";
 import { channelSenderAllowed, deliverReply, isOwnerSelfAssignment, workerReadToken, replyJob, scheduleReply } from "./worker-reply.js";
 import { Buffer } from 'node:buffer';
 import { Receiver } from "@upstash/qstash";
-import { loadRelayConfig, type RelayConfig } from "./config.js";
+import { loadRelayConfig, resolveOwnerId, resolveTargetAgent, type RelayConfig } from "./config.js";
 import { verifySlackSignature } from "./signature.js";
 import {
   findTargetMention,
   isCancelCommand,
   canCancelTask,
   isSupportedMessage,
-  allowedSourceApp,
+  allowedEventSource,
   type SlackMessageEvent,
 } from "./mentions.js";
 import { readContext, enrichParticipantNames } from "./slack-context.js";
 import {
   routeSlackThreadEvent,
+  botTurnLimitAtIngress,
   digest,
   threadKey,
   messageKey,
@@ -48,11 +49,12 @@ export async function recoverConfiguredMessages(env: NodeJS.ProcessEnv, send: ty
     const data=await response.json();
     if (!response.ok || !data.ok || !Array.isArray(data.messages)) throw new Error('recovery_read_unavailable');
     const source=data.messages.find((m:SlackMessageEvent)=>m.ts===messageTs);
-    if (!source || !isSupportedMessage({...source,type:'message',channel:channelId},config.allowedUserAppIds)) throw new Error('recovery_source_rejected');
+    if (!source || !isSupportedMessage({...source,type:'message',channel:channelId},config.allowedUserAppIds,config.allowedUserBotGrants)) throw new Error('recovery_source_rejected');
     const mention=findTargetMention(source.text,config.targetUserIds,config.targetSubteamIds);
     if (!mention) throw new Error('recovery_source_rejected');
     const event=parsedEvent({teamId:config.teamId,channelId,messageTs,threadTs:source.thread_ts??source.ts,
       senderUserId:source.user,text:source.text,mention,sourceFingerprint:sourceMessageFingerprint(source),
+      ...(source.bot_id ? {sourceBotId:source.bot_id} : {}),
       ...(source.app_id?{sourceAppId:source.app_id}:{}),...(source.files?{files:projectFiles(source.files,Number.MAX_SAFE_INTEGER)}:{})});
     if (!admitted(event,config,env.SLACK_CHANNEL_SENDER_GRANTS)) throw new Error('recovery_source_rejected');
     event.operation=isCancelCommand(event.text,config.targetUserIds,config.targetSubteamIds,config.cancelKeywords)?'cancel':'dispatch';
@@ -86,7 +88,7 @@ function record(value: unknown): value is Record<string, unknown> {
 function admitted(event: SlackThreadEvent, config: RelayConfig, senderGrants?: string): boolean {
   return (
     event.teamId === config.teamId &&
-    allowedSourceApp(event.sourceAppId, config.allowedUserAppIds) &&
+    allowedEventSource(event, config) &&
     (config.allowAllChannels || config.allowedChannelIds.has(event.channelId) || isOwnerSelfAssignment(event, config)) &&
     !config.blockedChannelIds.has(event.channelId) &&
     channelSenderAllowed(event, config, senderGrants) &&
@@ -112,6 +114,8 @@ function parsedEvent(value: unknown): SlackThreadEvent {
     typeof value.text !== "string" ||
     (value.sourceAppId !== undefined &&
       (typeof value.sourceAppId !== 'string' || !/^A[A-Z0-9]+$/u.test(value.sourceAppId))) ||
+    (value.sourceBotId !== undefined &&
+      (typeof value.sourceBotId !== 'string' || !/^B[A-Z0-9]+$/u.test(value.sourceBotId))) ||
     (value.sourceFingerprint !== undefined &&
       (typeof value.sourceFingerprint !== "string" || !/^[a-f0-9]{64}$/u.test(value.sourceFingerprint))) ||
     (value.operation !== undefined &&
@@ -142,6 +146,7 @@ function reason(error: unknown): string {
     "body_too_large",
     "invalid_event",
     "thread_lock_busy",
+    "bot_turn_limit_reached",
     "ambiguous_issue_create",
     "ambiguous_comment_create",
     "invalid_thread_state",
@@ -171,6 +176,7 @@ function reason(error: unknown): string {
     : "upstream_failed";
 }
 const permanentConsumerErrors = new Set([
+  "bot_turn_limit_reached",
   "invalid_event",
   "invalid_thread_state",
   "ambiguous_issue_mapping",
@@ -238,7 +244,7 @@ export async function acceptSlack(
   if (
     body.type !== "event_callback" ||
     !record(body.event) ||
-    !isSupportedMessage(body.event as SlackMessageEvent, config.allowedUserAppIds)
+    !isSupportedMessage(body.event as SlackMessageEvent, config.allowedUserAppIds, config.allowedUserBotGrants)
   )
     return json({ action: "ignored" });
   const event = body.event;
@@ -257,6 +263,7 @@ export async function acceptSlack(
       threadTs: event.thread_ts ?? event.ts,
       senderUserId: event.user,
       text: event.text,
+      ...(event.bot_id ? {sourceBotId:event.bot_id} : {}),
       ...(event.app_id ? {sourceAppId:event.app_id} : {}),
       mention,
       sourceFingerprint: sourceMessageFingerprint(event),
@@ -282,6 +289,9 @@ export async function acceptSlack(
     return json({ action: "ignored", reason: "cancel_not_allowed" });
   try {
     if (config.durableScheduler) {
+      if (payload.sourceBotId && await botTurnLimitAtIngress(payload, config,
+        new UpstashThreadStore(config.kvRestApiUrl, config.kvRestApiToken, fetchImpl)))
+        return json({ action: "ignored", reason: "bot_turn_limit_reached" });
       const id = await new DurableOutbox(config, fetchImpl).schedule(payload);
       console.info("relay_admission", {eventId: digest(messageKey(payload)), queueMessageId: id, transport: "redis"});
       return json({action: "accepted", queueMessageId: id});
@@ -318,6 +328,7 @@ export async function acceptSlack(
     });
     return json({ action: "accepted", queueMessageId: queued.messageId });
   } catch (error) {
+    if (reason(error) === "invalid_thread_state") return consumerFailure("invalid_thread_state");
     console.warn("relay_admission", {
       eventId: digest(messageKey(payload)),
       reason: reason(error),
@@ -361,7 +372,16 @@ export async function consumeQueue(
   }
   if (config.durableScheduler) {
     let payload: unknown;
-    try { payload = JSON.parse(raw); } catch { return consumerFailure('invalid_event'); }
+    try {
+      payload = JSON.parse(raw);
+      if (!record(payload) || payload.kind !== 'thread_reply') {
+        const event = parsedEvent(payload);
+        if (!admitted(event, config, env.SLACK_CHANNEL_SENDER_GRANTS))
+          return json({ action: "ignored", reason: "policy_changed" });
+        if (event.operation === "cancel" && !canCancelTask(event.senderUserId, config.targetUserIds))
+          return json({ action: "ignored", reason: "cancel_not_allowed" });
+      }
+    } catch { return consumerFailure('invalid_event'); }
     try {
       await new DurableOutbox(config,fetchImpl).schedule(payload);
       return json({action:'accepted',transport:'redis'});
@@ -432,11 +452,14 @@ export async function processRelayPayload(raw: string, env: NodeJS.ProcessEnv, f
           const context = await enrichParticipantNames(event,
             await readContext(event, contextToken, boundedFetch, env.WORKER_THREAD_REPLIES === 'true' ? {...options,includeNearby:false,currentThreadOnly:true} : options),
             config.slackContextToken, boundedFetch);
+          const target = resolveTargetAgent(event, config);
           const taskTicket = routeTicket(event,context,{
-            team:config.teamId, owner:config.allowedSenderIds.size === 1 ? [...config.allowedSenderIds][0] : undefined,
+            team:config.teamId, owner:resolveOwnerId(config),
             reviewChannel:env.GITHUB_REVIEW_CHANNEL, reviewGrants:env.GITHUB_REVIEW_CHANNEL_SENDER_GRANTS, selfChannel:env.GITHUB_REVIEW_SELF_CHANNEL,
             cancelKeywords:config.cancelKeywords, localEnabled:env.OWNER_LOCAL_TASKS === "true", businessChannel:env.BUSINESS_CHANNEL,
             businessSenders:env.BUSINESS_SENDERS, businessGrants:env.BUSINESS_CHANNEL_SENDER_GRANTS, businessTestDm:env.BUSINESS_TEST_DM, key:env.GITHUB_REVIEW_SIGNING_KEY,
+            compact:config.nativeMulticaReplies === true,
+            ...(config.multicaOperatorAgentId ? { role: target.role } : {}),
           });
           return taskTicket ? { ...context, githubReviewTicket: taskTicket } : context;
         },

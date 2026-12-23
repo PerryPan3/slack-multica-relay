@@ -4,8 +4,10 @@ export interface MulticaIssue {
   title: string;
   description?: string | null;
   project_id?: string | null;
+  parent_issue_id?: string | null;
   assignee_id?: string | null;
   assignee_type?: string | null;
+  status?: string | null;
 }
 export interface MulticaComment {
   id: string;
@@ -18,6 +20,12 @@ export interface ApiConfig {
   multicaWorkspaceId: string;
   multicaProjectId: string;
   multicaAgentId: string;
+  multicaOperatorAgentId?: string;
+}
+function allowedAgentId(config: ApiConfig, agentId: string | null | undefined, expectedAgentId?: string): boolean {
+  if (!agentId) return false;
+  if (expectedAgentId) return agentId === expectedAgentId;
+  return agentId === config.multicaAgentId || (!!config.multicaOperatorAgentId && agentId === config.multicaOperatorAgentId);
 }
 // A stale or unavailable heartbeat is not an execution failure. Leave queued work untouched.
 export async function runtimeOnline(config: ApiConfig, runtimeId: string | undefined, fetchImpl: typeof fetch = fetch, now = Date.now()): Promise<boolean> {
@@ -79,6 +87,7 @@ async function api(
 export async function getSlackReplyContext(
   config: ApiConfig,
   fetchImpl: typeof fetch = fetch,
+  agentId: string = config.multicaAgentId,
 ): Promise<SlackReplyContext> {
   let model: string | null = null;
   let serviceTier: SlackReplyContext["serviceTier"] = null;
@@ -86,7 +95,7 @@ export async function getSlackReplyContext(
   try {
     const response = await api(
       config,
-      `/api/agents/${encodeURIComponent(config.multicaAgentId)}`,
+      `/api/agents/${encodeURIComponent(agentId)}`,
       // workerd only supports follow/manual. A redirect remains a non-ok
       // response, so credentials never follow a Location to another target.
       { signal: AbortSignal.timeout(2000), redirect: "manual" },
@@ -96,7 +105,7 @@ export async function getSlackReplyContext(
     const body: unknown = await response.json();
     if (
       !object(body) ||
-      body.id !== config.multicaAgentId ||
+      body.id !== agentId ||
       body.workspace_id !== config.multicaWorkspaceId
     )
       throw new Error("invalid_multica_response");
@@ -114,7 +123,7 @@ export async function getSlackReplyContext(
   return {
     type: "slack_reply_context",
     source: "agent_config",
-    agentId: config.multicaAgentId,
+    agentId,
     capturedAt: new Date().toISOString(),
     status,
     model,
@@ -125,6 +134,8 @@ export async function findIssue(
   config: ApiConfig,
   marker: string,
   fetchImpl: typeof fetch = fetch,
+  expectedAgentId?: string,
+  expectedParentIssueId?: string,
 ): Promise<MulticaIssue | undefined> {
   const identity = marker.match(/[a-f0-9]{64}(?= -->$)/u)?.[0];
   if (!identity) throw new Error("invalid_thread_state");
@@ -141,17 +152,24 @@ export async function findIssue(
   if (
     candidate.project_id !== config.multicaProjectId ||
     candidate.assignee_type !== "agent" ||
-    candidate.assignee_id !== config.multicaAgentId
+    !allowedAgentId(config, candidate.assignee_id, expectedAgentId) ||
+    (expectedParentIssueId !== undefined && candidate.parent_issue_id !== expectedParentIssueId)
   )
     throw new Error("invalid_issue_scope");
   return candidate;
+}
+export interface CreateIssueOptions {
+  assigneeId?: string;
+  parentIssueId?: string;
 }
 export async function createIssue(
   config: ApiConfig,
   title: string,
   description: string,
   fetchImpl: typeof fetch = fetch,
+  options: CreateIssueOptions = {},
 ): Promise<MulticaIssue> {
+  const assigneeId = options.assigneeId || config.multicaAgentId;
   const response = await api(
     config,
     "/api/issues",
@@ -162,8 +180,9 @@ export async function createIssue(
         description,
         project_id: config.multicaProjectId,
         assignee_type: "agent",
-        assignee_id: config.multicaAgentId,
+        assignee_id: assigneeId,
         status: "todo",
+        ...(options.parentIssueId ? { parent_issue_id: options.parentIssueId } : {}),
       }),
     },
     fetchImpl,
@@ -177,10 +196,14 @@ export async function createIssue(
     ) {
       const existing = issue(body.issue),
         marker = description.split("\n")[0]!;
+      const expectedParentOk = options.parentIssueId !== undefined
+        ? existing.parent_issue_id === options.parentIssueId
+        : !existing.parent_issue_id;
       if (
         existing.project_id === config.multicaProjectId &&
         existing.assignee_type === "agent" &&
-        existing.assignee_id === config.multicaAgentId &&
+        existing.assignee_id === assigneeId &&
+        expectedParentOk &&
         existing.description?.startsWith(marker + "\n")
       )
         return existing;
@@ -188,7 +211,34 @@ export async function createIssue(
     throw new ApiError(409);
   }
   if (!response.ok) throw new ApiError(response.status);
-  return issue(await response.json());
+  const created = issue(await response.json());
+  const strictDual = !!config.multicaOperatorAgentId || options.parentIssueId !== undefined;
+  const expectedParentOk = options.parentIssueId !== undefined
+    ? created.parent_issue_id === options.parentIssueId
+    : !created.parent_issue_id;
+  if (
+    strictDual &&
+    (created.project_id !== config.multicaProjectId ||
+      created.assignee_type !== "agent" ||
+      created.assignee_id !== assigneeId ||
+      !expectedParentOk)
+  )
+    throw new Error("invalid_issue_scope");
+  return created;
+}
+export async function updateIssueStatus(
+  config: ApiConfig,
+  issueId: string,
+  status: "todo" | "in_progress" | "in_review" | "blocked" | "done" | "cancelled",
+  fetchImpl: typeof fetch = fetch,
+): Promise<void> {
+  const response = await api(
+    config,
+    `/api/issues/${encodeURIComponent(issueId)}`,
+    { method: "PATCH", body: JSON.stringify({ status }) },
+    fetchImpl,
+  );
+  if (!response.ok) throw new ApiError(response.status);
 }
 export async function findComment(
   config: ApiConfig,
@@ -304,7 +354,7 @@ export async function getIssue(
     result.id !== issueId ||
     result.project_id !== config.multicaProjectId ||
     result.assignee_type !== "agent" ||
-    result.assignee_id !== config.multicaAgentId
+    !allowedAgentId(config, result.assignee_id)
   )
     throw new Error("invalid_issue_scope");
   return result;

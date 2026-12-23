@@ -42,7 +42,9 @@ Slack ID 使用逗号分隔的大写标识符。`SLACK_TARGET_USER_IDS` 与 `SLA
 | `SLACK_ALLOWED_CHANNEL_IDS` | 是 | 允许触发的 Channel ID，逗号分隔。只有确实允许所有频道时才填写 `all`；缺失或留空会拒绝启动。 |
 | `SLACK_BLOCKED_CHANNEL_IDS` | 否 | 永不触发的 Channel ID；即使 allowlist 为 `all` 也优先阻止。 |
 | `SLACK_ALLOWED_SENDER_IDS` | 否 | 允许触发的 User ID。缺失或留空等同 `all`；owner-only 部署应填写 owner 的准确 ID。 |
-| `SLACK_ALLOWED_USER_APP_IDS` | 否 | 允许代表用户发送请求的应用 ID，逗号分隔；缺失或留空拒绝所有应用消息。 |
+| `SLACK_ALLOWED_USER_APP_IDS` | 否 | 不带机器人身份的代发应用 ID，逗号分隔。缺失或留空拒绝此类代发。 |
+| `SLACK_ALLOWED_USER_BOT_GRANTS` | 否 | 逗号分隔的 `USER_ID:APP_ID:BOT_ID`，例如 `U2:ABOTAPP:BBOTID`。缺失或留空拒绝全部机器人代发。三项依次以 U、A、B 开头，后接至少一位大写字母或数字。格式错误或列表中有空项时配置无效。 |
+| `SLACK_USER_BOT_MAX_TURNS_PER_THREAD` | 否 | 每个线程允许的机器人触发次数，默认 `2`。设置时须为大于等于 1 的十进制安全整数。 |
 | `SLACK_BLOCKED_SENDER_IDS` | 否 | 永不允许触发的 User ID。 |
 | `SLACK_BOT_TOKEN` | 条件必填 | reaction 添加、查询和清理优先使用的 Bot 身份，需 reactions:read/write。 |
 | `SLACK_USER_TOKEN` | 条件必填 | 未配置 Bot 时用于 reaction 的 User 身份。 |
@@ -52,7 +54,11 @@ Slack ID 使用逗号分隔的大写标识符。`SLACK_TARGET_USER_IDS` 与 `SLA
 
 Slack App Request URL 为 `https://<deployment-host>/api/slack/events`。只订阅目标频道类型需要的 message events；读取私有频道时必须把 App 安装到对应频道。
 
-应用代发仅接受已核实的 `app_id`，且消息必须保留发送人的 `user`，不能带有 `bot_id`、`bot_profile`、机器人 subtype 或 Relay 回帖标记。应用信任不扩大人员、频道或任务权限。入口、队列消费和最终回帖均复核应用信任；最终回帖还会回读原消息，确认应用 ID、发送人和正文未改变。不要根据显示名称或 “Sent using Claude” 正文判断来源。
+应用代发必须保留发送人的 `user`。不带 `bot_id` 和 `bot_profile` 的代发按应用白名单核验来源。机器人代发必须精确匹配同一条授权中的 `user`、`app_id` 和 `bot_id`，两种授权彼此独立。若提供 `bot_profile`，它必须是对象，其中出现的 `id` 和 `app_id` 必须与顶层字段一致。所有来源均拒绝 `bot_message`、`message_changed`、`message_deleted` 和任何带 `relay-delivery-` 前缀 block ID 的消息。
+
+授权不改变工作区、提及目标、频道、人员、屏蔽名单或任务权限。机器人不得以任何提及目标用户的身份触发任务，也不能取消任务。入口、消费、断网续接和 Worker 回帖都复核当前授权。Worker 发送前还会回读原线程，核对原消息的作者、应用 ID、机器人 ID 和正文，撤权或来源变化会阻止发送。
+
+同一 Multica 工作区、项目、Agent 和 Slack 工作区、频道、线程内，所有获准机器人共享上限。Redis 线程状态保留 90 天，每次保存时续期。持久收件入口提前忽略已超限的新消息，消费端在同一线程锁内再次检查。按 Slack 消息时间戳去重，写入前预留名额，Issue 或评论写入确认后计次。明确拒绝会释放名额，结果未知时保留名额，重试时按原标记回读。达到上限后，新机器人消息以 `bot_turn_limit_reached` 终止，不重试。同一消息重试不重复计次，真人及不带机器人身份的应用代发不受此限制。
 
 | 变量 | 必填 | 取值与来源 |
 | --- | --- | --- |
