@@ -74,10 +74,22 @@ describe("dual-role routing & reliability upgrades", () => {
     expect(() => loadRelayConfig({ ...baseEnv, SLACK_ALLOWED_SENDER_IDS: "UOWNER,U2", MULTICA_OPERATOR_AGENT_ID: "operator-agent", RELAY_OWNER_SLACK_USER_ID: "UOWNER" })).toThrow("invalid_configuration");
   });
 
-  it("resolves Reviewer vs Operator strictly by authenticated owner identity", () => {
+  it("resolves Reviewer vs Operator by authenticated owner identity and intent", () => {
     const cfg = { multicaAgentId: "rev", multicaOperatorAgentId: "op", relayOwnerSlackUserId: "UOWNER" };
     expect(resolveTargetAgent({ senderUserId: "UOWNER" }, cfg)).toEqual({ agentId: "op", role: "operator" });
-    expect(resolveTargetAgent({ senderUserId: "UCOLLEAGUE" }, cfg)).toEqual({ agentId: "rev", role: "reviewer" });
+    expect(resolveTargetAgent({ senderUserId: "UOWNER", text: "<@UOWNER> 修复一下这个问题" }, cfg)).toEqual({ agentId: "op", role: "operator" });
+    expect(resolveTargetAgent({ senderUserId: "UOWNER", text: "<@UOWNER> 帮我 review 一下，没问题就 merge 了" }, cfg)).toEqual({ agentId: "op", role: "operator" });
+    expect(resolveTargetAgent({ senderUserId: "UOWNER", text: "<@UOWNER> 好的，继续" }, cfg)).toEqual({ agentId: "op", role: "operator" });
+    // Pure review / read-only requests from owner stay on Reviewer (no needless subtask)
+    expect(resolveTargetAgent({ senderUserId: "UOWNER", text: "<@UOWNER> 再review一下" }, cfg)).toEqual({ agentId: "rev", role: "reviewer" });
+    expect(resolveTargetAgent({ senderUserId: "UOWNER", text: "<@UOWNER> CR一下 https://github.com/org/repo/pull/1" }, cfg)).toEqual({ agentId: "rev", role: "reviewer" });
+    expect(resolveTargetAgent({ senderUserId: "UOWNER", text: "<@UOWNER> 帮忙看一下这个数为什么偏高" }, cfg)).toEqual({ agentId: "rev", role: "reviewer" });
+    expect(resolveTargetAgent({ senderUserId: "UOWNER", text: "<@UOWNER> review 一下，不要修改" }, cfg)).toEqual({ agentId: "rev", role: "reviewer" });
+    expect(resolveTargetAgent({ senderUserId: "UOWNER", text: "<@UOWNER> 帮忙看一下为什么部署失败" }, cfg)).toEqual({ agentId: "rev", role: "reviewer" });
+    // Review + explicit write verbs route to Operator
+    expect(resolveTargetAgent({ senderUserId: "UOWNER", text: "<@UOWNER> review 后删除旧分支" }, cfg)).toEqual({ agentId: "op", role: "operator" });
+    expect(resolveTargetAgent({ senderUserId: "UOWNER", text: "<@UOWNER> 查一下然后更新配置" }, cfg)).toEqual({ agentId: "op", role: "operator" });
+    expect(resolveTargetAgent({ senderUserId: "UCOLLEAGUE", text: "<@UOWNER> 帮我 merge" }, cfg)).toEqual({ agentId: "rev", role: "reviewer" });
     expect(resolveTargetAgent({ senderUserId: "UOWNER", sourceAppId: "A1" }, cfg)).toEqual({ agentId: "rev", role: "reviewer" });
     expect(resolveTargetAgent({ senderUserId: "UOWNER", sourceBotId: "B1" }, cfg)).toEqual({ agentId: "rev", role: "reviewer" });
     expect(resolveTargetAgent({ senderUserId: "UOWNER" }, { multicaAgentId: "rev" })).toEqual({ agentId: "rev", role: "reviewer" });
@@ -238,7 +250,7 @@ describe("dual-role routing & reliability upgrades", () => {
     // B3: Perry opens Operator root thread -> clear KV -> cancel -> colleague posts new message -> MUST NOT enter Operator root!
     const opRootEv: SlackThreadEvent = {
       teamId: "T1", channelId: "C1", threadTs: "200.001", messageTs: "200.001",
-      senderUserId: "UOWNER", text: "<@UOWNER> 帮我查下表",
+      senderUserId: "UOWNER", text: "<@UOWNER> 帮我给张三开 Redshift 权限",
       mention: { type: "user", id: "UOWNER" },
     };
     const opRootRes = await routeSlackThreadEvent(opRootEv, routerConfig, fetchImpl);

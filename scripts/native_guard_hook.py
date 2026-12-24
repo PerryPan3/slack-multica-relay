@@ -59,6 +59,10 @@ def current_trigger_sender():
     relay = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(relay)
     cfg = {"workspaceId": workspace, "serverUrl": server}
+    if os.environ.get("MULTICA_PROFILE"):
+        cfg["profile"] = os.environ["MULTICA_PROFILE"]
+    if os.environ.get("MULTICA_CLI_PATH"):
+        cfg["multicaBin"] = os.environ["MULTICA_CLI_PATH"]
     runs = relay.multica_json(cfg, ["issue", "runs", issue])
     run, = [r for r in runs if r["id"] == task and r["issue_id"] == issue and r["workspace_id"] == workspace]
     if run["status"] != "running":
@@ -161,11 +165,40 @@ def read_sql(sql, dialect):
         logger.disabled = was_disabled
 
 
-def protected(path, cwd, ancestors=False):
+def task_workdir_root(path, mode=None):
+    """Return the active isolated task workdir root if path matches the active role/workspace/task workdir."""
+    if not isinstance(path, str) or not path:
+        return None
+    real = os.path.realpath(path)
+    prefix = os.path.realpath(os.path.join(REPO, ".private/runtime"))
+    role_pat = re.escape(mode) if mode in MODES else r"(?:readonly|operator)"
+    match = re.match(
+        r"^(" + re.escape(prefix) + r"/runs-" + role_pat + r"/([^/]+)/([^/]+)/workdir)(?:/|$)",
+        real,
+    )
+    if not match:
+        return None
+    root, ws_dir, task_dir = match.group(1), match.group(2), match.group(3)
+    ws_id = os.environ.get("MULTICA_WORKSPACE_ID", "").strip().lower()
+    task_id = os.environ.get("MULTICA_TASK_ID", "").strip().lower()
+    if not ws_id or not task_id:
+        return None
+    if not ws_dir.lower().endswith("-" + ws_id.split("-")[-1]):
+        return None
+    if not task_dir.lower().endswith("-" + task_id.split("-")[-1]):
+        return None
+    return root
+
+
+def protected(path, cwd, ancestors=False, allowed_workdir=None):
     if not isinstance(path, str) or not path:
         return False
     expanded = os.path.expanduser(path.replace("${HOME}", os.path.expanduser("~")).replace("$HOME/", "~/"))
     absolute = os.path.realpath(os.path.join(cwd, expanded))
+    if allowed_workdir:
+        allowed = os.path.realpath(allowed_workdir)
+        if absolute == allowed or absolute.startswith(allowed + "/"):
+            return False
     home = os.path.expanduser("~")
     roots = (
         home + "/.ssh",
@@ -308,7 +341,80 @@ def classify_mcp(name, data, mode):
     return UNKNOWN, False
 
 
-def classify_shell(command, cwd, workdir, mode):
+def sed_script_safe(script):
+    """Allowlist tokenizer for sed scripts: permits only read/print/substitute without w/W/e/E."""
+    if not isinstance(script, str) or not script.strip():
+        return False
+    n = len(script)
+    i = 0
+    while i < n:
+        ch = script[i]
+        if ch in " \t\r\n;{},!$0123456789+-~":
+            i += 1
+            continue
+        # Regex address /.../
+        if ch == "/":
+            i += 1
+            while i < n:
+                if script[i] == "\\":
+                    i += 2
+                    continue
+                if script[i] == "/":
+                    i += 1
+                    break
+                i += 1
+            else:
+                return False
+            # Optional regex address flags (e.g. I, M)
+            while i < n and script[i] in "IM":
+                i += 1
+            continue
+        # Alternate-delimiter regex address \c...c
+        if ch == "\\" and i + 1 < n and not script[i + 1].isalnum() and not script[i + 1].isspace():
+            delim = script[i + 1]
+            i += 2
+            while i < n:
+                if script[i] == "\\":
+                    i += 2
+                    continue
+                if script[i] == delim:
+                    i += 1
+                    break
+                i += 1
+            else:
+                return False
+            while i < n and script[i] in "IM":
+                i += 1
+            continue
+        if ch in "pPqQdDnNl=hHgGxz":
+            i += 1
+            continue
+        if ch in ("s", "y") and i + 1 < n:
+            delim = script[i + 1]
+            if delim.isspace() or delim == "\\":
+                return False
+            i += 2
+            for _ in range(2):
+                while i < n:
+                    if script[i] == "\\":
+                        i += 2
+                        continue
+                    if script[i] == delim:
+                        i += 1
+                        break
+                    i += 1
+                else:
+                    return False
+            while i < n and script[i].isalnum():
+                if script[i] in "wWeE":
+                    return False
+                i += 1
+            continue
+        return False
+    return True
+
+
+def classify_shell(command, cwd, workdir, mode, allowed_workdir=None):
     """Fail-closed shell classifier. Inspects ALL segments before returning."""
     if not isinstance(command, str) or not command.strip() or "`" in command or "$(" in command:
         return UNKNOWN, False
@@ -318,6 +424,7 @@ def classify_shell(command, cwd, workdir, mode):
     except ValueError:
         return UNKNOWN, False
 
+    candidate_cwds = [cwd]
     for args in segments:
         while args and (re.match(r"^[\w]+=", args[0]) or args[0] in ("env", "command", "exec")):
             if args[0] == "env" and len(args) > 1 and args[1].startswith("-"):
@@ -326,9 +433,9 @@ def classify_shell(command, cwd, workdir, mode):
         if not args:
             continue
         raw_cmd = args[0]
-        if raw_cmd in ("$MULTICA_GH_PATH", "${MULTICA_GH_PATH}"):
+        if raw_cmd in ("$MULTICA_GH_PATH", "${MULTICA_GH_PATH}", "${MULTICA_GH_PATH:-gh}"):
             name = "gh"
-        elif raw_cmd in ("$MULTICA_CLI_PATH", "${MULTICA_CLI_PATH}"):
+        elif raw_cmd in ("$MULTICA_CLI_PATH", "${MULTICA_CLI_PATH}", "${MULTICA_CLI_PATH:-multica}"):
             name = "multica"
         elif not raw_cmd or raw_cmd.startswith("-") or raw_cmd.startswith("$"):
             return UNKNOWN, False
@@ -345,10 +452,11 @@ def classify_shell(command, cwd, workdir, mode):
 
         if name in {"sh", "bash", "zsh"}:
             if len(words) == 2 and words[0] in ("-c", "-lc"):
-                denied, sub_owner = classify_shell(words[1], cwd, workdir, mode)
-                if denied:
-                    return denied, False
-                needs_owner = needs_owner or sub_owner
+                for cand in candidate_cwds:
+                    denied, sub_owner = classify_shell(words[1], cand, workdir, mode, allowed_workdir=allowed_workdir)
+                    if denied:
+                        return denied, False
+                    needs_owner = needs_owner or sub_owner
                 continue
             return UNKNOWN, False
 
@@ -360,15 +468,20 @@ def classify_shell(command, cwd, workdir, mode):
         if name == "cd":
             if len(words) != 1 or re.search(r"[\$`*?]", words[0]):
                 return UNKNOWN, False
-            cwd = os.path.realpath(os.path.join(cwd, os.path.expanduser(words[0])))
+            expanded_cd = os.path.expanduser(words[0])
+            new_cwds = [os.path.realpath(os.path.join(c, expanded_cd)) for c in candidate_cwds]
+            cwd = new_cwds[-1]
+            for nc in new_cwds:
+                if nc not in candidate_cwds:
+                    candidate_cwds.append(nc)
             continue
 
-        # Check shell redirections into protected paths.
+        # Check shell redirections into protected paths under any reachable cwd.
         for i, word in enumerate(args):
             if word in (">", ">>"):
                 if i + 1 >= len(args) or re.search(r"[\$`*?]", args[i + 1].replace("$HOME/", "").replace("${HOME}/", "")):
                     return UNKNOWN, False
-                if protected(args[i + 1], cwd):
+                if any(protected(args[i + 1], c, allowed_workdir=allowed_workdir) for c in candidate_cwds):
                     return PROTECTED, False
 
         if name in {"find", "rg", "sort"}:
@@ -376,14 +489,72 @@ def classify_shell(command, cwd, workdir, mode):
                 return UNKNOWN, False
             if any(w == "--pre" or w.startswith(("--pre=", "--output=")) for w in words):
                 return UNKNOWN, False
+            if name == "sort" and any(
+                w in ("-o", "--output")
+                or w.startswith(("-o", "--output="))
+                or (w.startswith("-") and not w.startswith("--") and "o" in w[1:])
+                for w in words
+            ):
+                return UNKNOWN, False
 
-        if name in {"rm", "mv", "cp", "tee", "chmod", "chown", "mkdir", "touch", "ln", "install", "truncate", "rmdir", "sed", "perl", "dd"}:
+        if name == "sed":
+            sed_scripts = []
+            sed_in_place = False
+            i = 0
+            while i < len(words):
+                w = words[i]
+                if w in ("-e", "--expression"):
+                    if i + 1 >= len(words):
+                        return UNKNOWN, False
+                    sed_scripts.append(words[i + 1])
+                    i += 2
+                    continue
+                if w.startswith("--expression="):
+                    sed_scripts.append(w.split("=", 1)[1])
+                    i += 1
+                    continue
+                if w.startswith("-e") and len(w) > 2:
+                    sed_scripts.append(w[2:])
+                    i += 1
+                    continue
+                if w in ("-i", "--in-place") or w.startswith(("-i", "--in-place=")):
+                    sed_in_place = True
+                    if w == "-i" and i + 1 < len(words) and words[i + 1] == "":
+                        i += 2
+                        continue
+                    i += 1
+                    continue
+                if w in ("--quiet", "--silent", "--regexp-extended"):
+                    i += 1
+                    continue
+                if w.startswith("-") and not w.startswith("--") and len(w) > 1 and all(ch in "nruE" for ch in w[1:]):
+                    i += 1
+                    continue
+                if w.startswith("-"):
+                    return UNKNOWN, False
+                if not sed_scripts:
+                    sed_scripts.append(w)
+                i += 1
+            if not sed_scripts or not all(sed_script_safe(s) for s in sed_scripts):
+                return UNKNOWN, False
+        else:
+            sed_in_place = False
+
+        if name in {"rm", "mv", "cp", "tee", "chmod", "chown", "mkdir", "touch", "ln", "install", "truncate", "rmdir", "perl", "dd"} or sed_in_place:
             for word in words:
                 if word.startswith("-") or word in (">", ">>"):
                     continue
                 if any(c in word.replace("$HOME/", "").replace("${HOME}/", "") for c in "$*?{}"):
                     return UNKNOWN, False
-                if protected(word.removeprefix("of="), cwd, ancestors=name in {"mv", "rm", "rmdir", "chmod", "chown"}):
+                if any(
+                    protected(
+                        word.removeprefix("of="),
+                        c,
+                        ancestors=name in {"mv", "rm", "rmdir", "chmod", "chown"},
+                        allowed_workdir=allowed_workdir,
+                    )
+                    for c in candidate_cwds
+                ):
                     return PROTECTED, False
 
         if name == "rm":
@@ -392,21 +563,22 @@ def classify_shell(command, cwd, workdir, mode):
                 for w in words:
                     if w.startswith("-"):
                         continue
-                    path = os.path.realpath(os.path.join(cwd, os.path.expanduser(w)))
-                    roots = (os.path.realpath("/tmp"), workdir)
-                    if not any(path == r or path.startswith(r.rstrip("/") + "/") for r in roots):
-                        if protected(w, cwd, ancestors=True):
-                            return HARD_BLOCKED, False
-                        if mode == "readonly":
-                            return READONLY_DENIED, False
-                        needs_owner = True
+                    for c in candidate_cwds:
+                        path = os.path.realpath(os.path.join(c, os.path.expanduser(w)))
+                        roots = (os.path.realpath("/tmp"), workdir)
+                        if not any(path == r or path.startswith(r.rstrip("/") + "/") for r in roots):
+                            if protected(w, c, ancestors=True, allowed_workdir=allowed_workdir):
+                                return HARD_BLOCKED, False
+                            if mode == "readonly":
+                                return READONLY_DENIED, False
+                            needs_owner = True
 
         elif name in ("pnpm", "npx", "npm"):
             nested = words[1:] if words[:1] == ["exec"] else words
             if nested[:1] == ["--"]:
                 nested = nested[1:]
             if nested[:1] in (["wrangler"], ["git"], ["gh"], ["dbt"]):
-                denied, sub_owner = classify_shell(shlex.join(nested), cwd, workdir, mode)
+                denied, sub_owner = classify_shell(shlex.join(nested), cwd, workdir, mode, allowed_workdir=allowed_workdir)
                 if denied:
                     return denied, False
                 needs_owner = needs_owner or sub_owner
@@ -513,7 +685,7 @@ def classify_shell(command, cwd, workdir, mode):
                         nested = nested[1:]
                 if not nested:
                     return UNKNOWN, False
-                denied, sub_owner = classify_shell(shlex.join(nested), sub_cwd, workdir, mode)
+                denied, sub_owner = classify_shell(shlex.join(nested), sub_cwd, workdir, mode, allowed_workdir=allowed_workdir)
                 if denied:
                     return denied, False
                 needs_owner = needs_owner or sub_owner
@@ -598,11 +770,32 @@ def classify_shell(command, cwd, workdir, mode):
                             needs_owner = True
 
         elif name == "multica":
-            positionals = [w for w in words if not w.startswith("-")]
+            positionals = []
+            skip_next = False
+            multica_value_flags = {
+                "--profile", "--server-url", "--workspace-id", "--output", "--limit",
+                "--parent", "--thread", "--tail", "--content", "--content-file",
+                "--idempotency-key", "--steer", "--ref", "--dir", "--branch",
+            }
+            for w in words:
+                if skip_next:
+                    skip_next = False
+                    continue
+                if w in multica_value_flags:
+                    skip_next = True
+                elif w.startswith("-"):
+                    continue
+                else:
+                    positionals.append(w)
+            is_help_or_version = (
+                words in (["-h"], ["--help"], ["help"], ["--version"], ["version"])
+                or (len(words) >= 2 and len(words) <= 3 and all(not w.startswith("-") for w in words[:-1]) and words[-1] in ("-h", "--help"))
+            )
             is_read = (
-                any(w in ("-h", "--help", "--version") for w in words)
+                is_help_or_version
                 or positionals[:2] in (
                     ["issue", "get"], ["issue", "list"], ["issue", "search"], ["issue", "runs"],
+                    ["issue", "children"],
                     ["skill", "get"], ["skill", "list"], ["agent", "get"], ["agent", "list"],
                     ["runtime", "list"], ["workspace", "get"], ["workspace", "list"],
                     ["repo", "list"], ["repo", "checkout"], ["doc", "get"], ["doc", "list"],
@@ -610,8 +803,31 @@ def classify_shell(command, cwd, workdir, mode):
                 )
                 or positionals[:3] in (["issue", "comment", "list"], ["agent", "skills", "list"])
             )
-            is_review_receipt_comment = positionals[:3] == ["issue", "comment", "add"]
-            if not is_read and not is_review_receipt_comment:
+            active_issue_id = os.environ.get("MULTICA_ISSUE_ID", "").strip()
+            has_steer = any(
+                w in ("--steer", "--steer-active") or w.startswith(("--steer=", "--steer-active="))
+                for w in words
+            )
+            is_review_receipt_comment = (
+                positionals[:3] == ["issue", "comment", "add"]
+                and len(positionals) >= 4
+                and not has_steer
+                and (not active_issue_id or positionals[3] == active_issue_id)
+            )
+            has_no_start_true = (
+                "--no-start" in words or "--no-start=true" in words
+            ) and not any(
+                w.startswith("--no-start=") and w.lower() != "--no-start=true" for w in words
+            )
+            is_own_issue_status = (
+                bool(active_issue_id)
+                and len(positionals) == 4
+                and positionals[:2] == ["issue", "status"]
+                and positionals[2] == active_issue_id
+                and positionals[3] in ("todo", "in_progress", "in_review", "done", "blocked")
+                and has_no_start_true
+            )
+            if not is_read and not is_review_receipt_comment and not is_own_issue_status:
                 if mode == "readonly":
                     return READONLY_DENIED, False
                 needs_owner = True
@@ -652,6 +868,7 @@ def decide(event, mode=None):
     if not isinstance(cwd, str) or not os.path.isabs(cwd):
         return UNKNOWN
 
+    allowed_workdir = task_workdir_root(cwd, mode=mode)
     needs_owner = False
     if name.startswith("mcp__"):
         denied, needs_owner = classify_mcp(name, data, mode)
@@ -664,7 +881,7 @@ def decide(event, mode=None):
         if data.get("tty"):
             return UNKNOWN
         workdir = os.path.realpath(os.path.join(cwd, data.get("workdir", "")))
-        denied, needs_owner = classify_shell(command, workdir, os.path.realpath(cwd), mode)
+        denied, needs_owner = classify_shell(command, workdir, os.path.realpath(cwd), mode, allowed_workdir=allowed_workdir)
         if denied:
             return denied
     elif name in ("apply_patch", "edit", "write", "multiedit", "write_file", "edit_file"):
@@ -674,7 +891,7 @@ def decide(event, mode=None):
             paths = [data.get("file_path", data.get("path"))]
         if not paths or not all(isinstance(p, str) and p for p in paths):
             return UNKNOWN
-        if any(protected(p, cwd) for p in paths):
+        if any(protected(p, cwd, allowed_workdir=allowed_workdir) for p in paths):
             return PROTECTED
     elif name == "write_stdin" and not data.get("chars"):
         return None

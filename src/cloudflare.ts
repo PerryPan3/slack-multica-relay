@@ -21,7 +21,7 @@ export default {
         try {
           const parsed = JSON.parse(raw) as { kind?: unknown; operation?: unknown; senderUserId?: string; sourceAppId?: string; sourceBotId?: string };
           if (parsed && parsed.kind !== 'thread_reply' && parsed.operation !== 'cancel' && typeof parsed.senderUserId === 'string') {
-            const { role } = resolveTargetAgent(parsed as { senderUserId: string; sourceAppId?: string; sourceBotId?: string }, config);
+            const { role } = resolveTargetAgent(parsed as { senderUserId: string; sourceAppId?: string; sourceBotId?: string; text?: string }, config);
             if (role === 'operator' && !operatorOnline) {
               return json({ action: 'deferred', reason: 'operator_runtime_offline' }, 202);
             }
