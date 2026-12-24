@@ -187,15 +187,25 @@ def read_source(config, issue_id, comment_id, runner=subprocess.run):
         if not row:
             raise ValueError('source_comment_missing')
         source = row.get('content', '')
-    if not source.startswith('<!-- relay-message:' if comment_id else '<!-- relay-thread:'):
+    if not source.startswith('<!-- relay-message:' if comment_id else ('<!-- relay-thread:', '<!-- relay-subtask:')):
         raise ValueError('invalid_relay_source')
     return envelope_from_text(source)
 
 
 def multica_json(config, args, runner=subprocess.run, timeout=15):
-    command = ['multica', '--server-url', config['serverUrl'],
-               '--workspace-id', config['workspaceId'], *args, '--output', 'json']
-    result = runner(command, capture_output=True, text=True, timeout=timeout)
+    multica_bin = config.get('multicaBin') or os.environ.get('MULTICA_CLI_PATH') or 'multica'
+    profile = config.get('profile') or os.environ.get('MULTICA_PROFILE')
+    command = [multica_bin]
+    run_kwargs = {'capture_output': True, 'text': True, 'timeout': timeout}
+    if profile:
+        command.extend(['--profile', profile])
+        run_kwargs['env'] = {
+            k: v for k, v in os.environ.items()
+            if k not in ('MULTICA_TASK_ID', 'MULTICA_ISSUE_ID', 'MULTICA_AGENT_ID', 'MULTICA_TOKEN')
+        }
+    command.extend(['--server-url', config['serverUrl'],
+                    '--workspace-id', config['workspaceId'], *args, '--output', 'json'])
+    result = runner(command, **run_kwargs)
     if result.returncode:
         raise ValueError('multica_read_failed')
     try:

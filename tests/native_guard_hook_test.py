@@ -40,8 +40,11 @@ class DualRoleGuardTests(unittest.TestCase):
                 "dbt compile --select model",
                 "gh pr view 915",
                 '"$MULTICA_GH_PATH" pr view 915',
+                '"${MULTICA_GH_PATH:-gh}" pr view 915',
                 '"$MULTICA_CLI_PATH" gh pr view 915',
                 '"$MULTICA_CLI_PATH" issue get 01a28c90-00d9-73e3-96e5-6bdf32d0079c',
+                '"${MULTICA_CLI_PATH:-multica}" issue children 01a28c90-00d9-73e3-96e5-6bdf32d0079c --workspace-id ws',
+                "sed -n '1,58p' CLAUDE.md",
                 "gh pr diff 915",
                 "gh pr checks 915",
                 "gh pr review 915 --approve",
@@ -97,7 +100,9 @@ class DualRoleGuardTests(unittest.TestCase):
             shell("git -C repo push"),
             shell("gh pr merge 915"),
             shell('"$MULTICA_GH_PATH" pr merge 915'),
+            shell('"${MULTICA_GH_PATH:-gh}" pr merge 915'),
             shell('"$MULTICA_CLI_PATH" gh pr merge 915'),
+            shell("multica issue status 01a28c90-00d9-73e3-96e5-6bdf32d0079c done"),
             shell("gh pr create --title test"),
             shell("gh api -XPOST repos/team/repo/issues"),
             shell("dbt run --select example"),
@@ -254,6 +259,92 @@ class DualRoleGuardTests(unittest.TestCase):
                 for event in cases:
                     with self.subTest(mode=mode, event=event):
                         self.assertEqual(guard.decide(event, mode=mode), guard.PROTECTED)
+
+    def test_task_workdir_writable_while_sibling_codex_home_and_private_stay_protected(self):
+        ws_id = "d273cd67-208d-412f-a691-3c3a4bcd0cac"
+        task_id = "01a2a366-8fdf-73bf-8565-ee0bc37942a2"
+        task_root = os.path.join(guard.REPO, ".private/runtime/runs-readonly/perry-slack-3c3a4bcd0cac/prly-999-ee0bc37942a2")
+        task_workdir = os.path.join(task_root, "workdir")
+        other_workdir = os.path.join(guard.REPO, ".private/runtime/runs-readonly/perry-slack-3c3a4bcd0cac/prly-998-aaaaaaaaaaaa/workdir")
+        env = {"MULTICA_WORKSPACE_ID": ws_id, "MULTICA_TASK_ID": task_id}
+        with patch.dict(os.environ, env, clear=False):
+            # Inside own task workdir: writes, tee, mkdir, and apply_patch are allowed
+            for event in (
+                {"tool_name": "Bash", "tool_input": {"command": "mkdir -p tmp && touch reply.md"}, "cwd": task_workdir},
+                {"tool_name": "Bash", "tool_input": {"command": "echo hi | tee reply.md"}, "cwd": task_workdir},
+                {"tool_name": "Bash", "tool_input": {"command": "sed -n '1,20p' reply.md"}, "cwd": task_workdir},
+                {"tool_name": "Bash", "tool_input": {"command": "sed -n '/word/p' reply.md"}, "cwd": task_workdir},
+                {"tool_name": "Write", "tool_input": {"file_path": os.path.join(task_workdir, "reply.md")}, "cwd": task_workdir},
+            ):
+                with self.subTest(allowed=event):
+                    self.assertIsNone(guard.decide(event, mode="readonly"))
+            # Spoofed other task cwd, wrong mode dir, sibling codex-home, conditional cd, review key, and .private root MUST stay protected!
+            for event in (
+                {"tool_name": "Write", "tool_input": {"file_path": os.path.join(other_workdir, "evil.md")}, "cwd": other_workdir},
+                {"tool_name": "Write", "tool_input": {"file_path": os.path.join(task_workdir, "reply.md")}, "cwd": task_workdir},
+                {"tool_name": "Bash", "tool_input": {"command": "touch ../codex-home/hooks.json"}, "cwd": task_workdir},
+                {"tool_name": "Write", "tool_input": {"file_path": os.path.join(task_root, "codex-home/config.toml")}, "cwd": task_workdir},
+                {"tool_name": "Bash", "tool_input": {"command": "touch ../../prly-other/workdir/evil"}, "cwd": task_workdir},
+                {"tool_name": "Bash", "tool_input": {"command": "touch ../../../../review/key"}, "cwd": task_workdir},
+                {"tool_name": "Bash", "tool_input": {"command": "sed -i '' 's/a/b/' ../codex-home/config.toml"}, "cwd": task_workdir},
+                {"tool_name": "Bash", "tool_input": {"command": "false && cd ../codex-home || touch ../codex-home/evil"}, "cwd": task_workdir},
+                {"tool_name": "Bash", "tool_input": {"command": "cd ../codex-home && false || touch config.toml"}, "cwd": task_workdir},
+                {"tool_name": "Bash", "tool_input": {"command": "rm -rf ../../../../../.private"}, "cwd": task_workdir},
+            ):
+                mode = "operator" if event == {"tool_name": "Write", "tool_input": {"file_path": os.path.join(task_workdir, "reply.md")}, "cwd": task_workdir} else "readonly"
+                with self.subTest(blocked=event, mode=mode):
+                    self.assertEqual(guard.decide(event, mode=mode), guard.PROTECTED)
+            # sed write commands & sort -o/-ro fail closed
+            for cmd in (
+                "sed -n 'w ../codex-home/out' reply.md",
+                "sed -n '/foo/w ../codex-home/out' reply.md",
+                "sed -n '/words/w ../codex-home/out' reply.md",
+                "sed -ne'/foo/w out' reply.md",
+                "sed -i 'w out' p reply.md",
+                "sed -i .bak 'w out' reply.md",
+                r"sed -n '\|foo|w ../codex-home/out' reply.md",
+                "sed 's/a/b/w ../codex-home/out' reply.md",
+                "sed -f evil.sed reply.md",
+                "sort -o ../codex-home/out reply.md",
+                "sort -ro ../codex-home/out reply.md",
+            ):
+                with self.subTest(opaque=cmd):
+                    self.assertEqual(guard.decide({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": task_workdir}, mode="readonly"), guard.UNKNOWN)
+        # Missing MULTICA_WORKSPACE_ID or MULTICA_TASK_ID grants NO workdir exemption
+        with patch.dict(os.environ, {"MULTICA_WORKSPACE_ID": "", "MULTICA_TASK_ID": ""}, clear=False):
+            self.assertEqual(
+                guard.decide({"tool_name": "Write", "tool_input": {"file_path": os.path.join(task_workdir, "reply.md")}, "cwd": task_workdir}, mode="readonly"),
+                guard.PROTECTED,
+            )
+
+    def test_own_issue_status_and_comment_scope(self):
+        own_id = "01a28c90-00d9-73e3-96e5-6bdf32d0079c"
+        other_id = "01a28c90-00d9-73e3-96e5-6bdf32d0079d"
+        with patch.dict(os.environ, {"MULTICA_ISSUE_ID": own_id}, clear=False):
+            # Own issue status requires --no-start
+            self.assertIsNone(guard.decide(shell(f'"$MULTICA_CLI_PATH" issue status {own_id} in_progress --no-start --workspace-id ws'), mode="readonly"))
+            self.assertEqual(
+                guard.decide(shell(f'"$MULTICA_CLI_PATH" issue status {own_id} in_progress --workspace-id ws'), mode="readonly"),
+                guard.READONLY_DENIED,
+            )
+            self.assertEqual(
+                guard.decide(shell(f'"$MULTICA_CLI_PATH" issue status {own_id} in_progress --no-start=false --workspace-id ws'), mode="readonly"),
+                guard.READONLY_DENIED,
+            )
+            self.assertEqual(
+                guard.decide(shell(f'"$MULTICA_CLI_PATH" issue status {other_id} done --no-start --workspace-id ws'), mode="readonly"),
+                guard.READONLY_DENIED,
+            )
+            # Own issue comment allowed without steer; other issue or --steer-active denied
+            self.assertIsNone(guard.decide(shell(f'"$MULTICA_CLI_PATH" issue comment add {own_id} --content ok'), mode="readonly"))
+            self.assertEqual(
+                guard.decide(shell(f'"$MULTICA_CLI_PATH" issue comment add {other_id} --content evil'), mode="readonly"),
+                guard.READONLY_DENIED,
+            )
+            self.assertEqual(
+                guard.decide(shell(f'"$MULTICA_CLI_PATH" issue comment add {own_id} --steer-active --content evil'), mode="readonly"),
+                guard.READONLY_DENIED,
+            )
 
     def test_subprocess_contract(self):
         for mode, cmd, expected in (
